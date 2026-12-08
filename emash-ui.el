@@ -373,14 +373,20 @@ and `#L<line>' suffixes."
                    (folded "▸ ")
                    (t "▾ ")))
          (header-line
-          (propertize (concat (propertize chevron 'face 'emash-meta-face)
-                              header "\n")
-                      'keymap emash-ui-header-map
-                      'mouse-face 'highlight
-                      'help-echo (if location
-                                     (format "RET/TAB: toggle | o: open %s" location)
-                                   "RET/TAB: toggle details")
-                      'emash-fragment-header t))
+          (concat
+           (propertize (concat (propertize chevron 'face 'emash-meta-face)
+                               header)
+                       'keymap emash-ui-header-map
+                       'mouse-face 'highlight
+                       'help-echo (if location
+                                      (format "RET/TAB: toggle | o: open %s" location)
+                                    "RET/TAB: toggle details")
+                       'emash-fragment-header t)
+           ;; Keep trailing newline outside `mouse-face' so adjacent folded
+           ;; headers do not merge into one contiguous hover-highlight block.
+           (propertize "\n"
+                       'keymap emash-ui-header-map
+                       'emash-fragment-header t)))
          (body-text
           (if (and has-body (not folded))
               (concat body (if (string-suffix-p "\n" body) "" "\n"))
