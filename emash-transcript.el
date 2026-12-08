@@ -1,0 +1,682 @@
+;;; emash-transcript.el --- Shared transcript, diff, and streaming primitives -*- lexical-binding: t; -*-
+
+;; Author: emash contributors
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "28.1"))
+
+;;; Commentary:
+;; Backend-agnostic transcript rendering engine shared across `emash' backends:
+;; - JSON/hash-table helpers (`emash-hash-get', `emash-ht')
+;; - User messages (`┃ ' left rail), thinking blocks, 50ms coalesced
+;;   assistant streaming, Markdown settlement, and `Copy' + token footer
+;; - Shared LCS unified diff builder and tool card formatting/upserts
+;; - Replay turn slicer and mode-line formatter
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'emash-ui)
+(require 'emash-markdown)
+
+(declare-function emash-composer-pending-count "emash-composer" (&optional buffer))
+(defvar emash-auto-approve-policy)
+
+;;; Customization
+
+(defcustom emash-max-tool-output-chars 16000
+  "Maximum characters kept in a single tool/thinking card body (nil disables).
+When exceeded, head and tail are preserved with a truncation marker."
+  :type '(choice (integer :tag "Max characters")
+                 (const :tag "Unlimited" nil))
+  :group 'emash)
+
+(defcustom emash-max-replay-turns 20
+  "Maximum recent user turns rendered when loading a session (nil loads all).
+Press `C-u C-c C-r' in a chat buffer to temporarily load the full history."
+  :type '(choice (integer :tag "Recent turns")
+                 (const :tag "Load all turns" nil))
+  :group 'emash)
+
+;;; Hash-table / alist helpers
+
+(defun emash-hash-get (obj key &optional default)
+  "Fetch string or symbol KEY from hash-table or alist OBJ, or return DEFAULT."
+  (cond
+   ((hash-table-p obj)
+    (gethash key obj default))
+   ((consp obj)
+    (let* ((sym (if (symbolp key) key (intern key)))
+           (str (if (stringp key) key (symbol-name key)))
+           (cell (or (assq sym obj) (assoc str obj))))
+      (if cell (cdr cell) default)))
+   (t default)))
+
+(defun emash-ht (&rest kvs)
+  "Build a string-keyed hash-table from alternating KEY VAL pairs in KVS."
+  (let ((ht (make-hash-table :test 'equal)))
+    (while kvs
+      (puthash (pop kvs) (pop kvs) ht))
+    ht))
+
+;;; Buffer-local transcript state
+
+(defvar-local emash-transcript--busy nil
+  "Non-nil while a prompt turn is running.")
+
+(defvar-local emash-transcript--replaying nil
+  "Non-nil while batch-replaying session history.")
+
+(defvar-local emash-transcript--stream-start nil
+  "Marker at the beginning of the current streaming assistant reply.")
+
+(defvar-local emash-transcript--stream-raw ""
+  "Raw Markdown accumulated for the current assistant reply (used for Copy).")
+
+(defvar-local emash-transcript--stream-pending ""
+  "Unflushed assistant text chunks waiting for the 50ms coalesce timer.")
+
+(defvar-local emash-transcript--stream-timer nil
+  "Active coalesce timer for assistant text chunks.")
+
+(defvar-local emash-transcript--thought-id nil
+  "Block ID of the active thinking fragment in the current turn.")
+
+(defvar-local emash-transcript--thought-text ""
+  "Accumulated reasoning text for the active thinking fragment.")
+
+(defvar-local emash-transcript--thought-counter 0
+  "Monotonic counter for thinking block IDs in this buffer.")
+
+(defvar-local emash-transcript--tools nil
+  "Hash-table mapping tool/call ID to stored tool state or snapshot.")
+
+(defvar-local emash-transcript--ctx-used nil
+  "Latest reported context tokens used.")
+
+(defvar-local emash-transcript--ctx-size nil
+  "Latest reported context window size.")
+
+(defvar-local emash-transcript--title nil
+  "Current session title.")
+
+(defvar-local emash-transcript--last-user-text nil
+  "Last optimistically rendered user message text (for dedup on echo).")
+
+(defvar-local emash-transcript--last-block-kind nil
+  "Kind of the last rendered transcript block: `user', `process', or `assistant'.")
+
+(defvar-local emash-transcript-title-fn nil
+  "Buffer-local or global callback (TITLE) invoked when title updates.")
+
+(defvar-local emash-transcript-mode-line-fn nil
+  "Buffer-local function returning backend mode-line tokens list.")
+
+(defvar-local emash-transcript-reset-hook nil
+  "Buffer-local hook run when `emash-transcript-reset-state' clears state.")
+
+(defun emash-transcript-ensure-blank-line ()
+  "Ensure a single blank line separates the previous block from the next one."
+  (emash-ui-with-transcript-write
+    (save-excursion
+      (goto-char (emash-ui-insert-point))
+      (unless (bobp)
+        (cond
+         ((not (eq (char-before) ?\n))
+          (insert (propertize "\n\n" 'read-only t 'rear-nonsticky '(read-only))))
+         ((not (and (> (point) (1+ (point-min)))
+                    (eq (char-before (1- (point))) ?\n)))
+          (insert (propertize "\n" 'read-only t 'rear-nonsticky '(read-only)))))))))
+
+(defun emash-transcript-reset-state ()
+  "Reset all buffer-local transcript state for a fresh or reloaded buffer."
+  (when (timerp emash-transcript--stream-timer)
+    (cancel-timer emash-transcript--stream-timer))
+  (emash-ui-reset-index)
+  (setq emash-transcript--busy nil
+        emash-transcript--replaying nil
+        emash-transcript--stream-start nil
+        emash-transcript--stream-raw ""
+        emash-transcript--stream-pending ""
+        emash-transcript--stream-timer nil
+        emash-transcript--thought-id nil
+        emash-transcript--thought-text ""
+        emash-transcript--thought-counter 0
+        emash-transcript--tools (make-hash-table :test 'equal)
+        emash-transcript--last-user-text nil
+        emash-transcript--last-block-kind nil)
+  (run-hooks 'emash-transcript-reset-hook))
+
+(defun emash-transcript-truncate-output (text)
+  "Truncate TEXT to `emash-max-tool-output-chars' keeping head and tail."
+  (if (and (stringp text)
+           (integerp emash-max-tool-output-chars)
+           (> emash-max-tool-output-chars 200)
+           (> (length text) emash-max-tool-output-chars))
+      (let* ((limit emash-max-tool-output-chars)
+             (head-len (floor (* limit 0.6)))
+             (tail-len (- limit head-len))
+             (omitted (- (length text) head-len tail-len)))
+        (concat (substring text 0 head-len)
+                (format "\n… [truncated %d chars; customize `emash-max-tool-output-chars'] …\n"
+                        omitted)
+                (substring text (- (length text) tail-len))))
+    text))
+
+(defun emash-transcript-set-title (title)
+  "Store TITLE in current buffer and invoke `emash-transcript-title-fn'."
+  (when (and (stringp title) (not (string-empty-p (string-trim title))))
+    (setq emash-transcript--title title)
+    (when (functionp emash-transcript-title-fn)
+      (funcall emash-transcript-title-fn title))
+    (force-mode-line-update)))
+
+;;; Mode-line formatting (pure text, TUI-friendly)
+
+(defun emash-transcript-format-mode-line (&optional backend-items)
+  "Format terminal-safe mode-line segment combining shared & BACKEND-ITEMS."
+  (let* ((auto-badge (pcase (and (boundp 'emash-auto-approve-policy)
+                                  emash-auto-approve-policy)
+                       ('rules (propertize "AUTO:rules" 'face 'emash-tool-pending-face))
+                       ('all-safe (propertize "AUTO:safe" 'face 'emash-tool-pending-face))
+                       ('all (propertize "AUTO:ALL!" 'face 'emash-tool-error-face))
+                       (_ nil)))
+         (pending-n (if (fboundp 'emash-composer-pending-count)
+                        (emash-composer-pending-count (current-buffer))
+                      0))
+         (pending-badge (when (> pending-n 0)
+                          (propertize (format "APPROVAL(%d) C-c C-a" pending-n)
+                                      'face 'emash-tool-pending-face)))
+         (ctx (when (and (numberp emash-transcript--ctx-used)
+                         (numberp emash-transcript--ctx-size)
+                         (> emash-transcript--ctx-size 0))
+                ;; Escape `%' as `%%' for Emacs `mode-line-format'.
+                (format "%d%%%%"
+                        (round (* 100.0 (/ (float emash-transcript--ctx-used)
+                                           emash-transcript--ctx-size))))))
+         (parts (delq nil
+                      (append
+                       (list (when emash-transcript--busy
+                               (propertize "●" 'face 'emash-tool-pending-face))
+                             pending-badge
+                             auto-badge)
+                       backend-items
+                       (list ctx)))))
+    (concat "<" (string-join parts " · ") ">")))
+
+(defun emash-transcript-mode-line ()
+  "Return the mode-line status segment for the current `emash' buffer."
+  (let ((backend-items (when (functionp emash-transcript-mode-line-fn)
+                         (funcall emash-transcript-mode-line-fn))))
+    (emash-transcript-format-mode-line backend-items)))
+
+;;; User messages (`┃ ' left rail, never copied with text)
+
+(defun emash-transcript-user-message (text)
+  "Insert user-authored TEXT with a terminal-safe `┃ ' left rail."
+  (emash-transcript-flush-stream t)
+  (setq emash-transcript--thought-id nil
+        emash-transcript--thought-text "")
+  (let* ((trimmed (string-trim text))
+         (rail (propertize "┃ "
+                           'face 'emash-user-rail-face
+                           'font-lock-face 'emash-user-rail-face))
+         (body (propertize (concat trimmed "\n")
+                           'face 'emash-user-body-face
+                           'font-lock-face 'emash-user-body-face
+                           'line-prefix rail
+                           'wrap-prefix rail
+                           'read-only t
+                           'front-sticky '(read-only)
+                           'rear-nonsticky '(read-only face font-lock-face
+                                             line-prefix wrap-prefix))))
+    (emash-ui-with-transcript-write
+      (save-excursion
+        (goto-char (emash-ui-insert-point))
+        (unless (or (bobp) (eq (char-before) ?\n))
+          (insert (propertize "\n" 'read-only t 'rear-nonsticky '(read-only))))
+        (unless (bobp)
+          (insert (propertize "\n" 'read-only t 'rear-nonsticky '(read-only))))
+        (insert body)
+        (insert (propertize "\n" 'read-only t 'rear-nonsticky '(read-only)))))
+    (setq emash-transcript--last-block-kind 'user)))
+
+;;; Thinking blocks
+
+(defun emash-transcript--thought-preview (text)
+  "Return a single-line truncated preview of thinking TEXT."
+  (let* ((flat (replace-regexp-in-string "[ \t\n\r]+" " " (string-trim text)))
+         (max-len 64))
+    (if (> (length flat) max-len)
+        (concat (substring flat 0 (- max-len 1)) "…")
+      flat)))
+
+(defun emash-transcript-thought-chunk (text)
+  "Append thinking delta TEXT to the active thinking fragment."
+  (when (and (stringp text) (not (string-empty-p text)))
+    (when (eq emash-transcript--last-block-kind 'assistant)
+      (emash-transcript-flush-stream t)
+      (emash-transcript-ensure-blank-line))
+    (unless emash-transcript--thought-id
+      (setq emash-transcript--thought-counter
+            (1+ emash-transcript--thought-counter)
+            emash-transcript--thought-id
+            (format "thought-%d" emash-transcript--thought-counter)
+            emash-transcript--thought-text ""))
+    (setq emash-transcript--thought-text
+          (concat emash-transcript--thought-text text))
+    (let* ((preview (emash-transcript--thought-preview
+                     emash-transcript--thought-text))
+           (header (concat (propertize "✶" 'face 'emash-thinking-face)
+                           " "
+                           (propertize "Think" 'face 'emash-tool-title-face)
+                           (unless (string-empty-p preview)
+                             (propertize (concat "  " preview)
+                                         'face 'emash-meta-face))))
+           (body (propertize (concat "  "
+                                     (replace-regexp-in-string
+                                      "\n" "\n  "
+                                      (emash-transcript-truncate-output
+                                       (string-trim emash-transcript--thought-text))))
+                             'face 'emash-meta-face)))
+      (emash-ui-upsert-fragment
+       emash-transcript--thought-id
+       :header header :body body :folded t)
+      (setq emash-transcript--last-block-kind 'process))))
+
+;;; Tool dots, LCS diffs, and shared tool cards
+
+(defun emash-transcript-tool-dot (status)
+  "Return a status-colored leading dot for tool STATUS."
+  (pcase status
+    ("completed" (propertize "●" 'face 'emash-tool-success-face))
+    ("pending"   (propertize "●" 'face 'emash-tool-pending-face))
+    ("stopped"   (propertize "●" 'face 'emash-meta-face))
+    ((or "failed" "error" "cancelled")
+     (propertize "●" 'face 'emash-tool-error-face))
+    (_ (propertize "●" 'face 'emash-tool-running-face))))
+
+(defun emash-transcript--diff-lcs-ops (old-vec new-vec)
+  "Return list of (OP . LINE) for vectors OLD-VEC and NEW-VEC."
+  (let* ((m (length old-vec))
+         (n (length new-vec)))
+    (if (> (* m n) 65536)
+        (let ((ops nil))
+          (dotimes (i m) (push (cons 'del (aref old-vec i)) ops))
+          (dotimes (j n) (push (cons 'add (aref new-vec j)) ops))
+          (nreverse ops))
+      (let* ((cols (1+ n))
+             (dp (make-vector (* (1+ m) cols) 0)))
+        (cl-loop for i from (1- m) downto 0 do
+                 (cl-loop for j from (1- n) downto 0 do
+                          (let ((idx (+ (* i cols) j)))
+                            (aset dp idx
+                                  (if (equal (aref old-vec i) (aref new-vec j))
+                                      (1+ (aref dp (+ (* (1+ i) cols) (1+ j))))
+                                    (max (aref dp (+ (* (1+ i) cols) j))
+                                         (aref dp (+ (* i cols) (1+ j)))))))))
+        (let ((i 0) (j 0) (ops nil))
+          (while (or (< i m) (< j n))
+            (cond
+             ((and (< i m) (< j n)
+                   (equal (aref old-vec i) (aref new-vec j)))
+              (push (cons 'ctx (aref old-vec i)) ops)
+              (setq i (1+ i) j (1+ j)))
+             ((and (< i m)
+                   (or (= j n)
+                       (>= (aref dp (+ (* (1+ i) cols) j))
+                           (aref dp (+ (* i cols) (1+ j))))))
+              (push (cons 'del (aref old-vec i)) ops)
+              (setq i (1+ i)))
+             (t
+              (push (cons 'add (aref new-vec j)) ops)
+              (setq j (1+ j)))))
+          (nreverse ops))))))
+
+(defun emash-transcript-diff-hunk-lines (old-text new-text)
+  "Compute formatted diff lines and (ADDS DELS) between OLD-TEXT and NEW-TEXT."
+  (let* ((split-clean (lambda (s)
+                        (when (stringp s)
+                          (let ((ls (split-string s "\n")))
+                            (when (and (> (length ls) 1)
+                                       (string-empty-p (car (last ls))))
+                              (setq ls (butlast ls)))
+                            ls))))
+         (old-lines (funcall split-clean old-text))
+         (new-lines (funcall split-clean new-text))
+         (adds 0)
+         (dels 0)
+         (out nil))
+    (if (null old-lines)
+        (dolist (ln new-lines)
+          (setq adds (1+ adds))
+          (push (propertize (concat "  + " ln) 'face 'emash-diff-add-face)
+                out))
+      (let* ((ctx 3)
+             (prefix 0)
+             (old-len (length old-lines))
+             (new-len (length new-lines)))
+        (while (and (< prefix old-len) (< prefix new-len)
+                    (equal (nth prefix old-lines) (nth prefix new-lines)))
+          (setq prefix (1+ prefix)))
+        (let ((suffix 0))
+          (while (and (< (+ prefix suffix) old-len)
+                      (< (+ prefix suffix) new-len)
+                      (equal (nth (- old-len 1 suffix) old-lines)
+                             (nth (- new-len 1 suffix) new-lines)))
+            (setq suffix (1+ suffix)))
+          (let* ((ctx-pre (min ctx prefix))
+                 (ctx-suf (min ctx suffix))
+                 (old-mid (vconcat (cl-subseq old-lines prefix (- old-len suffix))))
+                 (new-mid (vconcat (cl-subseq new-lines prefix (- new-len suffix))))
+                 (ops (emash-transcript--diff-lcs-ops old-mid new-mid))
+                 (head-ctx (cl-loop for k from 0 below ctx-pre
+                                    collect (cons 'ctx (nth (+ (- prefix ctx-pre) k)
+                                                            old-lines))))
+                 (tail-ctx (cl-loop for k from 0 below ctx-suf
+                                    collect (cons 'ctx (nth (+ (- old-len suffix) k)
+                                                            old-lines))))
+                 (full-ops (nconc head-ctx ops tail-ctx)))
+            (let* ((len (length full-ops))
+                   (keep (make-vector len nil))
+                   (prev-kept nil))
+              (dotimes (idx len)
+                (unless (eq (car (nth idx full-ops)) 'ctx)
+                  (cl-loop for k from (max 0 (- idx ctx)) to (min (1- len) (+ idx ctx))
+                           do (aset keep k t))))
+              (dotimes (idx len)
+                (when (aref keep idx)
+                  (when (and prev-kept (> (- idx prev-kept) 1))
+                    (push (propertize "  ⋯" 'face 'emash-diff-context-face) out))
+                  (setq prev-kept idx)
+                  (pcase (car (nth idx full-ops))
+                    ('del
+                     (setq dels (1+ dels))
+                     (push (propertize (concat "  - " (cdr (nth idx full-ops)))
+                                       'face 'emash-diff-del-face)
+                           out))
+                    ('add
+                     (setq adds (1+ adds))
+                     (push (propertize (concat "  + " (cdr (nth idx full-ops)))
+                                       'face 'emash-diff-add-face)
+                           out))
+                    (_
+                     (push (propertize (concat "    " (cdr (nth idx full-ops)))
+                                       'face 'emash-diff-context-face)
+                           out))))))))))
+    (list (nreverse out) adds dels)))
+
+(defun emash-transcript-format-diff-hunks (hunks &optional sep-between-p)
+  "Render list of (PATH OLD-TEXT NEW-TEXT) HUNKS into aligned +/- lines.
+When SEP-BETWEEN-P is non-nil, inserts `⋯' between distinct hunks without paths."
+  (let ((lines nil)
+        (total-adds 0)
+        (total-dels 0)
+        (first t))
+    (dolist (h hunks)
+      (pcase-let* ((`(,path ,old-text ,new-text) h)
+                   (res (emash-transcript-diff-hunk-lines old-text new-text))
+                   (dlines (nth 0 res))
+                   (adds (nth 1 res))
+                   (dels (nth 2 res)))
+        (setq total-adds (+ total-adds adds)
+              total-dels (+ total-dels dels))
+        (when (and sep-between-p (not first) (null path))
+          (push (propertize "  ⋯" 'face 'emash-diff-context-face) lines))
+        (setq first nil)
+        (when path
+          (push (propertize (concat "  " (abbreviate-file-name path))
+                            'face 'emash-diff-path-face)
+                lines))
+        (if dlines
+            (setq lines (nconc (nreverse dlines) lines))
+          (push (propertize "  (no text changes)"
+                            'face 'emash-diff-context-face)
+                lines))))
+    (when lines
+      (push (propertize (format "  └ +%d -%d" total-adds total-dels)
+                        'face 'emash-meta-face)
+            lines)
+      (emash-transcript-truncate-output
+       (string-join (nreverse lines) "\n")))))
+
+(cl-defun emash-transcript-format-tool-body
+    (&key kind cmd raw-in out-text diff-body exit-code signal pending-note footer-error)
+  "Build indented body string for a tool card using normalized attributes."
+  (let ((lines nil)
+        (trimmed-out (and (stringp out-text)
+                          (not (string-empty-p (string-trim out-text)))
+                          (emash-transcript-truncate-output out-text))))
+    (cond
+     ((equal kind "execute")
+      (when cmd
+        (push (concat "  " (propertize "$ " 'face 'emash-tool-prompt-face) cmd)
+              lines))
+      (when trimmed-out
+        (push (propertize "  ────────────────────────────"
+                          'face 'emash-divider-face)
+              lines)
+        (dolist (l (split-string (string-trim-right trimmed-out) "\n"))
+          (push (concat "  " (string-trim-right l "\r")) lines)))
+      (cond
+       ((and (integerp exit-code) (/= exit-code 0))
+        (push (propertize (format "  ✗ exit %d" exit-code)
+                          'face 'emash-tool-error-face)
+              lines))
+       ((stringp signal)
+        (push (propertize (format "  ✗ killed by signal %s" signal)
+                          'face 'emash-tool-error-face)
+              lines))))
+     ((and (equal kind "edit") diff-body)
+      (push diff-body lines)
+      (when trimmed-out
+        (push (propertize "  ────────────────────────────"
+                          'face 'emash-divider-face)
+              lines)
+        (dolist (l (split-string (string-trim-right trimmed-out) "\n"))
+          (push (concat "  " (string-trim-right l "\r")) lines))))
+     (t
+      (when (and (hash-table-p raw-in) (> (hash-table-count raw-in) 0))
+        (push (concat (propertize "  IN  " 'face 'emash-meta-face)
+                      (json-serialize raw-in))
+              lines))
+      (when trimmed-out
+        (push (propertize "  OUT" 'face 'emash-meta-face) lines)
+        (dolist (l (split-string (string-trim-right trimmed-out) "\n"))
+          (push (concat "  " (string-trim-right l "\r")) lines)))))
+    (when pending-note
+      (push (propertize pending-note 'face 'emash-tool-pending-face) lines))
+    (when (and (stringp footer-error) (not (string-empty-p footer-error)))
+      (push (propertize footer-error 'face 'emash-tool-error-face) lines))
+    (when lines
+      (string-join (nreverse lines) "\n"))))
+
+(cl-defun emash-transcript-upsert-tool-card
+    (call-id &key title subtitle status body location status-note)
+  "Flush stream if needed, then upsert collapsible tool fragment for CALL-ID."
+  (let ((was-assistant (eq emash-transcript--last-block-kind 'assistant)))
+    (emash-transcript-flush-stream t)
+    (when was-assistant
+      (emash-transcript-ensure-blank-line)))
+  (setq emash-transcript--thought-id nil
+        emash-transcript--thought-text "")
+  (let ((header (concat (emash-transcript-tool-dot status)
+                        " "
+                        (propertize title 'face 'emash-tool-title-face)
+                        (or subtitle "")
+                        (or status-note ""))))
+    (emash-ui-upsert-fragment
+     (format "tool-%s" call-id)
+     :header header
+     :body body
+     :folded t
+     :location location)
+    (setq emash-transcript--last-block-kind 'process)))
+
+;;; Assistant streaming text (50ms coalesced)
+
+(defun emash-transcript--flush-pending-buffer (buf)
+  "Flush pending assistant chunks into live buffer BUF."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (setq emash-transcript--stream-timer nil)
+      (unless (string-empty-p emash-transcript--stream-pending)
+        (let ((chunk emash-transcript--stream-pending))
+          (setq emash-transcript--stream-pending ""
+                emash-transcript--stream-raw
+                (concat emash-transcript--stream-raw chunk))
+          (when (and (null emash-transcript--stream-start)
+                     (eq emash-transcript--last-block-kind 'process))
+            (emash-transcript-ensure-blank-line))
+          (emash-ui-with-transcript-write
+            (save-excursion
+              (goto-char (emash-ui-insert-point))
+              (unless emash-transcript--stream-start
+                (unless (or (bobp) (eq (char-before) ?\n))
+                  (insert (propertize "\n" 'read-only t
+                                      'rear-nonsticky '(read-only))))
+                (setq emash-transcript--stream-start (copy-marker (point))))
+              (insert (propertize chunk
+                                  'read-only t
+                                  'front-sticky '(read-only)
+                                  'rear-nonsticky '(read-only)))))
+          (setq emash-transcript--last-block-kind 'assistant))))))
+
+(defun emash-transcript-assistant-chunk (text)
+  "Queue assistant text delta TEXT for coalesced insertion."
+  (when (and (stringp text) (not (string-empty-p text)))
+    (setq emash-transcript--thought-id nil
+          emash-transcript--thought-text "")
+    (setq emash-transcript--stream-pending
+          (concat emash-transcript--stream-pending text))
+    (if (or emash-transcript--replaying
+            (null emash-transcript--stream-start))
+        (emash-transcript--flush-pending-buffer (current-buffer))
+      (unless (timerp emash-transcript--stream-timer)
+        (setq emash-transcript--stream-timer
+              (run-at-time 0.05 nil
+                           #'emash-transcript--flush-pending-buffer
+                           (current-buffer)))))))
+
+(defun emash-transcript-flush-stream (&optional format-markdown)
+  "Flush pending assistant text; optionally render Markdown and close block."
+  (when (timerp emash-transcript--stream-timer)
+    (cancel-timer emash-transcript--stream-timer)
+    (setq emash-transcript--stream-timer nil))
+  (emash-transcript--flush-pending-buffer (current-buffer))
+  (when (and format-markdown
+             (markerp emash-transcript--stream-start)
+             (marker-buffer emash-transcript--stream-start))
+    (let ((start (marker-position emash-transcript--stream-start))
+          (end (emash-ui-insert-point)))
+      (emash-ui-with-transcript-write
+        (save-excursion
+          (goto-char end)
+          (unless (eq (char-before) ?\n)
+            (insert (propertize "\n" 'read-only t 'rear-nonsticky '(read-only))))
+          (emash-markdown-render-region
+           start (point) (get-buffer-window (current-buffer) t))))
+      (set-marker emash-transcript--stream-start nil)
+      (setq emash-transcript--stream-start nil))))
+
+;;; Reply footer & errors
+
+(defun emash-transcript-finish-turn (&optional total-tokens out-tokens stop-reason normal-stops)
+  "Finalize the active turn, render Markdown, and paint reply footer.
+NORMAL-STOPS is a list of stop reason strings that should not paint a badge."
+  (let ((raw-copy emash-transcript--stream-raw))
+    (emash-transcript-flush-stream t)
+    (setq emash-transcript--busy nil
+          emash-transcript--stream-raw ""
+          emash-transcript--thought-id nil
+          emash-transcript--thought-text "")
+    (let ((items nil)
+          (ok-stops (or normal-stops '("end_turn" "completed"))))
+      (when (and (stringp raw-copy) (not (string-empty-p (string-trim raw-copy))))
+        (let ((map (make-sparse-keymap))
+              (copy-fn (lambda ()
+                         (interactive)
+                         (kill-new raw-copy)
+                         (message "Copied reply to kill ring"))))
+          (define-key map (kbd "RET") copy-fn)
+          (define-key map (kbd "<mouse-1>") copy-fn)
+          (push (propertize "Copy"
+                            'face 'emash-button-face
+                            'mouse-face 'highlight
+                            'keymap map
+                            'help-echo "Copy raw Markdown reply")
+                items)))
+      (when (and (integerp total-tokens) (> total-tokens 0))
+        (push (propertize (if (and (integerp out-tokens) (> out-tokens 0))
+                              (format "%d tok (%d out)" total-tokens out-tokens)
+                            (format "%d tok" total-tokens))
+                          'face 'emash-meta-face)
+              items))
+      (when (and (stringp stop-reason)
+                 (not (member stop-reason ok-stops)))
+        (push (propertize (format "[%s]" stop-reason)
+                          'face 'emash-meta-face)
+              items))
+      (when items
+        (emash-ui-with-transcript-write
+          (save-excursion
+            (goto-char (emash-ui-insert-point))
+            (insert (propertize
+                     (concat (string-join (nreverse items)
+                                          (propertize " · " 'face 'emash-meta-face))
+                             "\n\n")
+                     'read-only t
+                     'front-sticky '(read-only)
+                     'rear-nonsticky '(read-only keymap mouse-face)))))))
+    (force-mode-line-update)))
+
+(defun emash-transcript-error (text)
+  "Render a standalone error notice TEXT in the transcript."
+  (emash-transcript-flush-stream t)
+  (setq emash-transcript--busy nil)
+  (emash-ui-with-transcript-write
+    (save-excursion
+      (goto-char (emash-ui-insert-point))
+      (insert (propertize (format "● Error: %s\n\n" text)
+                          'face 'emash-tool-error-face
+                          'read-only t
+                          'front-sticky '(read-only)
+                          'rear-nonsticky '(read-only)))))
+  (force-mode-line-update))
+
+;;; Replay turn trimming helpers
+
+(defun emash-transcript-slice-recent-turns (events max-turns user-event-pred)
+  "Keep only events belonging to the latest MAX-TURNS user turns in EVENTS.
+USER-EVENT-PRED is called on each event and returns non-nil for a user turn.
+Returns (HIDDEN-TURNS . KEPT-EVENTS)."
+  (if (not (and (integerp max-turns) (> max-turns 0)))
+      (cons 0 events)
+    (let ((turn-starts nil)
+          (idx 0))
+      (dolist (ev events)
+        (when (funcall user-event-pred ev)
+          (push idx turn-starts))
+        (setq idx (1+ idx)))
+      (setq turn-starts (nreverse turn-starts))
+      (let ((total (length turn-starts)))
+        (if (<= total max-turns)
+            (cons 0 events)
+          (let* ((hidden (- total max-turns))
+                 (cut-idx (nth hidden turn-starts)))
+            (cons hidden (nthcdr cut-idx events))))))))
+
+(defun emash-transcript-insert-hidden-notice (message)
+  "Insert a muted replay truncation notice MESSAGE at the insert point."
+  (emash-ui-with-transcript-write
+    (save-excursion
+      (goto-char (emash-ui-insert-point))
+      (insert (propertize message
+                          'face 'emash-meta-face
+                          'font-lock-face 'emash-meta-face
+                          'read-only t
+                          'front-sticky '(read-only)
+                          'rear-nonsticky '(read-only))))))
+
+(provide 'emash-transcript)
+;;; emash-transcript.el ends here
