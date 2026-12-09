@@ -403,5 +403,27 @@
       (while (search-forward "✶ Think" nil t) (setq count (1+ count)))
       (should (= count 1)))))
 
+(ert-deftest emash-core-test-thinking-regains-focus-after-tool-card ()
+  "Verify reasoning that resumes after a tool card expands and folds the card."
+  (with-temp-buffer
+    (emash-mode)
+    (emash-transcript-thought-chunk "first")
+    (should (emash-core-test--fragment-expanded-p "thought-1"))
+    (emash-transcript-upsert-tool-card "c1" :title "Read a" :status "in_progress"
+                                       :body "  body")
+    (should (emash-core-test--fragment-expanded-p "tool-c1"))
+    (should-not (emash-core-test--fragment-expanded-p "thought-1"))
+    ;; New reasoning opens expanded and folds the tool card back down.
+    (emash-transcript-thought-chunk "second")
+    (should (emash-core-test--fragment-expanded-p "thought-2"))
+    (should-not (emash-core-test--fragment-expanded-p "tool-c1"))
+    ;; Coalesced deltas of the active fragment keep it expanded.
+    (emash-transcript-thought-chunk " more")
+    (emash-transcript-flush-thought)
+    (should (emash-core-test--fragment-expanded-p "thought-2"))
+    ;; The reply folds the newest reasoning block.
+    (emash-transcript-assistant-chunk "done")
+    (should-not (emash-core-test--fragment-expanded-p "thought-2"))))
+
 (provide 'emash-core-test)
 ;;; emash-core-test.el ends here

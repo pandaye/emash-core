@@ -305,8 +305,10 @@ toggle on it is preserved until the next block starts streaming."
                   (string-join (nreverse emash-transcript--thought-pending) ""))
           emash-transcript--thought-pending nil)
     (let* ((id emash-transcript--thought-id)
-           ;; A late tick must not steal focus back from a newer block.
-           (current (or (null emash-transcript--active-fragment)
+           ;; A fresh fragment always takes focus (and folds the previous
+           ;; block); a late tick for an older fragment must not steal it.
+           (current (or (null (emash-ui-find-fragment id))
+                        (null emash-transcript--active-fragment)
                         (equal emash-transcript--active-fragment id)))
            (body (propertize (concat "  "
                                      (replace-regexp-in-string
