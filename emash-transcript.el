@@ -259,6 +259,12 @@ toggle on it is preserved until the next block starts streaming."
       (when prev
         (emash-ui-set-fold prev t)))))
 
+(defun emash-transcript--close-active-fragment ()
+  "Fold the auto-expanded fragment once real reply prose starts streaming."
+  (when emash-transcript--active-fragment
+    (emash-ui-set-fold emash-transcript--active-fragment t)
+    (setq emash-transcript--active-fragment nil)))
+
 ;;; Thinking blocks
 
 (defun emash-transcript-thought-chunk (text)
@@ -642,6 +648,7 @@ Keys are sorted so a card does not reshuffle while a tool is running."
 (defun emash-transcript-assistant-chunk (text)
   "Queue assistant text delta TEXT for coalesced insertion."
   (when (and (stringp text) (not (string-empty-p text)))
+    (emash-transcript--close-active-fragment)
     (setq emash-transcript--thought-id nil
           emash-transcript--thought-text "")
     (setq emash-transcript--stream-pending

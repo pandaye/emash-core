@@ -146,14 +146,19 @@
       (should-not (string-match-p "- old" (buffer-string)))
       (goto-char (car tb))
       (emash-ui-toggle-fold-at-point))
+    (let ((txt (buffer-string)))
+      (should (string-match-p "- old" txt))
+      (should (string-match-p "\\+ new" txt))
+      (should (string-match-p "└ \\+1 -1" txt)))
+    ;; Reply prose folds the last process block before streaming in.
     (emash-transcript-assistant-chunk "Done **bold**.")
+    (should-not (string-match-p "- old" (buffer-string)))
     (emash-transcript-finish-turn 100 20 "completed")
     (let ((txt (buffer-string)))
       (should (string-match-p "Hello" txt))
       (should (string-match-p "✶ Think" txt))
-      (should (string-match-p "- old" txt))
-      (should (string-match-p "\\+ new" txt))
-      (should (string-match-p "└ \\+1 -1" txt))
+      (should (string-match-p "Edit a.txt" txt))
+      (should-not (string-match-p "- old" txt))
       (should (string-match-p "Done bold\\." txt))
       (should (string-match-p "100 tok (20 out)" txt))
       (should (string-match-p "Copy" txt)))))
@@ -275,7 +280,10 @@
     (emash-transcript-upsert-tool-card "c2" :title "Read b" :status "in_progress"
                                        :body "  body two")
     (should (emash-core-test--fragment-expanded-p "tool-c2"))
-    (should-not (emash-core-test--fragment-expanded-p "tool-c1"))))
+    (should-not (emash-core-test--fragment-expanded-p "tool-c1"))
+    ;; The final reply prose folds the last process block as well.
+    (emash-transcript-assistant-chunk "final answer")
+    (should-not (emash-core-test--fragment-expanded-p "tool-c2"))))
 
 (ert-deftest emash-core-test-json-args-formatting ()
   "Verify tool arguments render as stable multi-line key/value blocks."
