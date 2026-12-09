@@ -318,5 +318,27 @@
     (should (string-match-p "^  OUT$" body))
     (should (string-match-p "^    ok$" body))))
 
+(ert-deftest emash-core-test-long-command-wrapping ()
+  "Verify long shell commands wrap under `$ ' and keep short ones intact."
+  (let* ((long-cmd (mapconcat #'identity (make-list 40 "arg") " "))
+         (lines (split-string (emash-transcript-format-tool-body
+                               :kind "execute" :cmd long-cmd :width 40)
+                              "\n")))
+    (should (> (length lines) 2))
+    (should (string-prefix-p "  $ arg" (car lines)))
+    ;; Continuations are only indented, they never repeat the prompt.
+    (should (cl-every (lambda (l) (string-prefix-p "    arg" l)) (cdr lines)))
+    (should-not (string-match-p "\\$ " (string-join (cdr lines) "\n")))
+    (should (cl-every (lambda (l) (<= (string-width l) 44)) lines)))
+  ;; Short commands keep the single-line form.
+  (should (equal (emash-transcript-format-tool-body :kind "execute" :cmd "ls -l")
+                 "  $ ls -l"))
+  ;; Explicit newlines stay hard breaks with a hanging indent.
+  (should (equal (split-string (emash-transcript-format-tool-body
+                                :kind "execute"
+                                :cmd "for i in 1 2; do\n  echo $i\ndone")
+                               "\n")
+                 '("  $ for i in 1 2; do" "      echo $i" "    done"))))
+
 (provide 'emash-core-test)
 ;;; emash-core-test.el ends here

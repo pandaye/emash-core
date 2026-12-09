@@ -39,6 +39,14 @@ Press `C-u C-c C-r' in a chat buffer to temporarily load the full history."
                  (const :tag "Load all turns" nil))
   :group 'emash)
 
+(defcustom emash-transcript-command-wrap-width nil
+  "Maximum display width for a shell command shown in a tool card.
+When nil, follow the width of the window showing the chat buffer so long
+one-liners wrap instead of running off the edge."
+  :type '(choice (const :tag "Follow window width" nil)
+                 (integer :tag "Fixed columns"))
+  :group 'emash)
+
 ;;; Hash-table / alist helpers
 
 (defun emash-hash-get (obj key &optional default)
@@ -541,8 +549,55 @@ Keys are sorted so a card does not reshuffle while a tool is running."
     (emash-transcript-truncate-output
      (string-join (emash-transcript--json-arg-lines args 0) "\n"))))
 
+(defun emash-transcript--command-wrap-width (&optional window)
+  "Return the body width usable for a wrapped command in WINDOW."
+  (or emash-transcript-command-wrap-width
+      (let* ((wins (if (window-live-p window)
+                       (list window)
+                     (get-buffer-window-list (current-buffer) nil t)))
+             (cols (if wins
+                       (apply #'min (mapcar #'window-body-width wins))
+                     100)))
+        (max 40 (- cols 8)))))
+
+(defun emash-transcript--wrap-command (text width)
+  "Return TEXT split into lines no wider than WIDTH, breaking at spaces.
+Existing newlines stay hard breaks and short lines are left untouched so
+shell snippets and heredocs keep their own layout."
+  (let ((out nil))
+    (dolist (logical (split-string text "\n"))
+      (if (<= (string-width logical) width)
+          (push logical out)
+        (let ((cur nil)
+              (lead (and (string-match "\\`[ \t]+" logical)
+                         (match-string 0 logical))))
+          (dolist (word (split-string logical "[ \t]+" t))
+            (cond
+             ((null cur) (setq cur (concat lead word)))
+             ((<= (+ (string-width cur) 1 (string-width word)) width)
+              (setq cur (concat cur " " word)))
+             (t (push cur out)
+                (setq cur word))))
+          (push cur out))))
+    (nreverse out)))
+
+(defun emash-transcript-format-command-lines (cmd &optional width)
+  "Return `$ ' flagged display line(s) for shell command CMD.
+Long commands wrap with a hanging indent that lines up under the command
+text; continuation lines carry no prompt."
+  (let ((wrapped (emash-transcript--wrap-command
+                  (string-trim-right cmd)
+                  (or width (emash-transcript--command-wrap-width)))))
+    (cl-loop for line in wrapped
+             for idx from 0
+             collect (if (zerop idx)
+                         (concat "  " (propertize "$ " 'face 'emash-tool-prompt-face)
+                                 line)
+                       (concat "    " line)))))
+
 (cl-defun emash-transcript-format-tool-body
-    (&key kind cmd raw-in out-text diff-body exit-code signal pending-note footer-error)
+    (&key kind cmd raw-in out-text diff-body exit-code signal pending-note
+          footer-error width)
   "Build indented body string for a tool card using normalized attributes."
   (let ((lines nil)
         (trimmed-out (and (stringp out-text)
@@ -550,9 +605,9 @@ Keys are sorted so a card does not reshuffle while a tool is running."
                           (emash-transcript-truncate-output out-text))))
     (cond
      ((equal kind "execute")
-      (when cmd
-        (push (concat "  " (propertize "$ " 'face 'emash-tool-prompt-face) cmd)
-              lines))
+      (when (and (stringp cmd) (not (string-empty-p (string-trim cmd))))
+        (dolist (l (emash-transcript-format-command-lines cmd width))
+          (push l lines)))
       (when trimmed-out
         (push (propertize "  ────────────────────────────"
                           'face 'emash-divider-face)
