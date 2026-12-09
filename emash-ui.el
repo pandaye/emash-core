@@ -526,18 +526,31 @@ Point at END (the boundary shared with the next block) stays at the boundary
 even when TEXT has a different length, so a fragment that keeps re-rendering
 while streaming cannot yank the cursor to the block start (or the block above)."
   (let* ((pt (point))
+         ;; The mark must survive too: without this the anchor collapses onto
+         ;; START, so an active meow selection silently grows back to the block
+         ;; start on every re-render.
+         ;; `mark' signals when unset, so go through the marker; an inactive
+         ;; stale mark does not need preserving.
+         (mark-pos (and mark-active (marker-position (mark-marker))))
+         (active mark-active)
          (old-len (- end start))
          (new-len (length text))
-         (new-pt (cond
-                  ((< pt start) pt)
-                  ((<= pt end) (+ start (min (- pt start) new-len)))
-                  (t (+ pt (- new-len old-len))))))
+         (moved (lambda (pos)
+                  (cond
+                   ((< pos start) pos)
+                   ((<= pos end) (+ start (min (- pos start) new-len)))
+                   (t (+ pos (- new-len old-len))))))
+         (new-pt (funcall moved pt)))
     (goto-char start)
     (delete-region start end)
     (insert text)
     ;; Lower bound is `point-min', not START: a point *before* the fragment
     ;; must stay where the user put it.
-    (goto-char (min (max new-pt (point-min)) (point-max)))))
+    (goto-char (min (max new-pt (point-min)) (point-max)))
+    (when mark-pos
+      (set-marker (mark-marker) (min (max (funcall moved mark-pos) (point-min))
+                                     (point-max))))
+    (setq mark-active active)))
 
 (defun emash-ui--replace-fragment (block-id state)
   "Re-render fragment BLOCK-ID in place from STATE."

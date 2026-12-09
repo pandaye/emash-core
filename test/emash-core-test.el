@@ -489,5 +489,33 @@
     (should (equal (emash-ui--following-windows)
                    (get-buffer-window-list (current-buffer) nil t)))))
 
+(ert-deftest emash-core-test-refresh-keeps-active-selection ()
+  "Verify an active selection keeps its anchor when a block re-renders.
+Without this the mark collapses onto the fragment start on every streaming
+tick, so a meow `,t'/`,l' selection visually grows back to the block start."
+  (with-temp-buffer
+    (emash-mode)
+    (emash-transcript-thought-chunk "第一行思考\n第二行思考\n第三行思考")
+    (emash-transcript-flush-thought)
+    (let* ((frag (emash-ui-find-fragment "thought-1"))
+           (start (+ (car frag) 8)))
+      (goto-char (+ start 3))
+      (set-mark (copy-marker start))
+      (activate-mark)
+      (let ((pt (point))
+            (mk (mark t)))
+        (setq emash-transcript--thought-id "thought-1"
+              emash-transcript--thought-pending (list "追加一句"))
+        (emash-transcript--render-thought)
+        (should (= (point) pt))
+        (should (= (mark t) mk))
+        (should mark-active))
+      ;; A buffer without an active mark must re-render without error.
+      (deactivate-mark)
+      (setq emash-transcript--thought-id "thought-1"
+            emash-transcript--thought-pending (list "再追加一句"))
+      (emash-transcript--render-thought)
+      (should (string-match-p "再追加一句" (buffer-string))))))
+
 (provide 'emash-core-test)
 ;;; emash-core-test.el ends here
