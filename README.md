@@ -10,6 +10,7 @@ Shared, TUI-first Emacs frontend library for AI harness clients (`agy-emash`, `d
 - `emash-composer.el` — `❯ ` editable composer, prompt history, `/` command & `@` file CAPF, safety rules, and non-intrusive interaction queue
 - `emash-session.el` — Recents + `cwd`-grouped session list view
 - `emash-chat.el` — base `emash-mode` major mode and keymap
+- `emash-ibuffer.el` — unified `M-x emash-ibuffer` (`*Emash-Ibuffer*`) session manager across all backends & live buffers
 - `emash-core.el` — library entrypoint
 
 ## Verification
