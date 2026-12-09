@@ -425,5 +425,27 @@
     (emash-transcript-assistant-chunk "done")
     (should-not (emash-core-test--fragment-expanded-p "thought-2"))))
 
+(ert-deftest emash-core-test-fragment-refresh-keeps-point ()
+  "Verify streaming re-renders never yank the cursor to a block start."
+  (with-temp-buffer
+    (emash-mode)
+    (emash-transcript-thought-chunk "第一段思考")
+    (emash-transcript-flush-thought)
+    (emash-transcript-upsert-tool-card "c1" :title "Read a" :status "in_progress"
+                                       :body "  out")
+    ;; Point inside a body stays on its text while the body keeps growing.
+    (goto-char (- (cdr (emash-ui-find-fragment "thought-1")) 3))
+    (let ((pt (point)))
+      (setq emash-transcript--thought-id "thought-1"
+            emash-transcript--thought-pending (list "更多思考"))
+      (emash-transcript--render-thought)
+      (should (= (point) pt)))
+    ;; Point at the next block's start does not fall back to the previous block.
+    (goto-char (car (emash-ui-find-fragment "tool-c1")))
+    (setq emash-transcript--thought-id "thought-1"
+          emash-transcript--thought-pending (list "还要更多"))
+    (emash-transcript--render-thought)
+    (should (= (point) (car (emash-ui-find-fragment "tool-c1"))))))
+
 (provide 'emash-core-test)
 ;;; emash-core-test.el ends here

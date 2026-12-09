@@ -504,20 +504,35 @@ manual fold toggle when updating an existing block."
                       :location location))
          (rendered (emash-ui--render-fragment-text state)))
     (emash-ui-with-transcript-write
-      (save-excursion
-        (atomic-change-group
-          (if bounds
-              (let ((start (car bounds)))
-                (delete-region start (cdr bounds))
-                (goto-char start)
-                (insert rendered)
-                (emash-ui--index-put block-id start)
-                (cons start (point)))
+      (atomic-change-group
+        (if bounds
+            (let ((start (car bounds)))
+              (emash-ui--replace-region start (cdr bounds) rendered)
+              (emash-ui--index-put block-id start)
+              (cons start (+ start (length rendered))))
+          (save-excursion
             (goto-char (emash-ui-insert-point))
             (let ((start (point)))
               (insert rendered)
               (emash-ui--index-put block-id start)
               (cons start (point)))))))))
+
+(defun emash-ui--replace-region (start end text)
+  "Replace the text between START and END with TEXT, keeping point on its text.
+Point at END (the boundary shared with the next block) stays at the boundary
+even when TEXT has a different length, so a fragment that keeps re-rendering
+while streaming cannot yank the cursor to the block start (or the block above)."
+  (let* ((pt (point))
+         (old-len (- end start))
+         (new-len (length text))
+         (new-pt (cond
+                  ((< pt start) pt)
+                  ((<= pt end) (+ start (min (- pt start) new-len)))
+                  (t (+ pt (- new-len old-len))))))
+    (goto-char start)
+    (delete-region start end)
+    (insert text)
+    (goto-char (min (max new-pt start) (point-max)))))
 
 (defun emash-ui--replace-fragment (block-id state)
   "Re-render fragment BLOCK-ID in place from STATE."
@@ -525,13 +540,10 @@ manual fold toggle when updating an existing block."
     (when bounds
       (let ((rendered (emash-ui--render-fragment-text state)))
         (emash-ui-with-transcript-write
-          (save-excursion
-            (atomic-change-group
-              (let ((start (car bounds)))
-                (delete-region start (cdr bounds))
-                (goto-char start)
-                (insert rendered)
-                (emash-ui--index-put block-id start)))))
+          (atomic-change-group
+            (let ((start (car bounds)))
+              (emash-ui--replace-region start (cdr bounds) rendered)
+              (emash-ui--index-put block-id start))))
         t))))
 
 (defun emash-ui-refresh-fragments ()
@@ -593,13 +605,9 @@ follow the frame instead of the width that was current when the block landed."
   (let* ((state (get-text-property (point) 'emash-fragment-state))
          (block-id (and state (plist-get state :id))))
     (when block-id
-      (let* ((bounds (emash-ui-find-fragment block-id))
-             (new-state (copy-sequence state))
-             (start (car bounds))
-             (pos-offset (- (point) start)))
+      (let ((new-state (copy-sequence state)))
         (plist-put new-state :folded (not (plist-get state :folded)))
-        (when (emash-ui--replace-fragment block-id new-state)
-          (goto-char (min (+ start pos-offset) (point-max))))))))
+        (emash-ui--replace-fragment block-id new-state)))))
 
 (defun emash-ui-set-fold (block-id folded)
   "Set the fold state of fragment BLOCK-ID to FOLDED and re-render it.
