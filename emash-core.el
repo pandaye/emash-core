@@ -15,7 +15,6 @@
 ;; - `emash-composer'   — `❯ ' input, history, CAPFs, safety rules & queue
 ;; - `emash-session'    — Recents + cwd-grouped session list view
 ;; - `emash-chat'       — base `emash-mode' major mode and keymap
-;; - `emash-ibuffer'    — unified ibuffer-style multi-backend session manager
 
 ;;; Code:
 
@@ -25,7 +24,6 @@
 (require 'emash-composer)
 (require 'emash-session)
 (require 'emash-chat)
-(require 'emash-ibuffer)
 
 ;;;###autoload
 (defun emash-core-reload ()
@@ -40,7 +38,6 @@
                   "emash-composer.el"
                   "emash-session.el"
                   "emash-chat.el"
-                  "emash-ibuffer.el"
                   "emash-core.el")))
     (dolist (face (face-list))
       (when (string-prefix-p "emash-" (symbol-name face))

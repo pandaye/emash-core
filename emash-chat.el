@@ -17,12 +17,6 @@
 (require 'emash-transcript)
 (require 'emash-composer)
 
-(defvar-local emash-chat--backend nil
-  "Backend identifier string (e.g. \"agy\", \"dsh\") bound to this chat buffer.")
-
-(defvar-local emash-chat--session-id nil
-  "Backend session ID bound to this chat buffer.")
-
 (defvar-local emash-chat--send-fn nil
   "Backend function (&optional PREFIX-ARG) invoked by `C-c C-c'.")
 
