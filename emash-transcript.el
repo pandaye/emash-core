@@ -11,6 +11,8 @@
 ;;   assistant streaming, Markdown settlement, and `Copy' + token footer
 ;; - Auto-focus of the newest thinking/tool fragment (older ones fold away)
 ;; - Shared LCS unified diff builder, JSON argument formatting, and tool cards
+;;   (headers, commands and JSON values are laid out so a window resize
+;;   rewraps/retruncates them instead of freezing the width at render time)
 ;; - Replay turn slicer and mode-line formatter
 
 ;;; Code:
@@ -37,23 +39,6 @@ When exceeded, head and tail are preserved with a truncation marker."
 Press `C-u C-c C-r' in a chat buffer to temporarily load the full history."
   :type '(choice (integer :tag "Recent turns")
                  (const :tag "Load all turns" nil))
-  :group 'emash)
-
-(defcustom emash-transcript-command-wrap-width nil
-  "Maximum display width for a shell command shown in a tool card.
-When nil, follow the width of the window showing the chat buffer so long
-one-liners wrap instead of running off the edge."
-  :type '(choice (const :tag "Follow window width" nil)
-                 (integer :tag "Fixed columns"))
-  :group 'emash)
-
-(defcustom emash-transcript-tool-title-max-width nil
-  "Maximum display width of a tool card header title.
-When nil, follow the window width of the chat buffer. Long multi-line titles
-(e.g. a whole shell command) are collapsed to one line and truncated, the
-full text stays visible in the card body."
-  :type '(choice (const :tag "Follow window width" nil)
-                 (integer :tag "Fixed columns"))
   :group 'emash)
 
 ;;; Hash-table / alist helpers
@@ -558,60 +543,35 @@ Keys are sorted so a card does not reshuffle while a tool is running."
     (emash-transcript-truncate-output
      (string-join (emash-transcript--json-arg-lines args 0) "\n"))))
 
-(defun emash-transcript--window-width (&optional window)
-  "Return the body width of the chat WINDOW, defaulting to 100 columns."
-  (let ((wins (if (window-live-p window)
-                  (list window)
-                (get-buffer-window-list (current-buffer) nil t))))
-    (if wins (apply #'min (mapcar #'window-body-width wins)) 100)))
+(defun emash-transcript--leading-indent (line)
+  "Return the number of leading space columns in LINE."
+  (let ((idx 0))
+    (while (and (< idx (length line)) (eq (aref line idx) ?\s))
+      (setq idx (1+ idx)))
+    idx))
 
-(defun emash-transcript--available-width (reserved &optional window)
-  "Return width left for content in WINDOW after RESERVED columns."
-  (max 40 (- (emash-transcript--window-width window) reserved)))
-
-(defun emash-transcript--command-wrap-width (&optional window)
-  "Return the body width usable for a wrapped command in WINDOW."
-  (or emash-transcript-command-wrap-width
-      (emash-transcript--available-width 8 window)))
-
-(defun emash-transcript--wrap-command (text width)
-  "Return TEXT split into lines no wider than WIDTH, breaking at spaces.
-Existing newlines stay hard breaks and short lines are left untouched so
-shell snippets and heredocs keep their own layout."
-  (let ((out nil))
-    (dolist (logical (split-string text "\n"))
-      (if (<= (string-width logical) width)
-          (push logical out)
-        (let ((cur nil)
-              (lead (and (string-match "\\`[ \t]+" logical)
-                         (match-string 0 logical))))
-          (dolist (word (split-string logical "[ \t]+" t))
-            (cond
-             ((null cur) (setq cur (concat lead word)))
-             ((<= (+ (string-width cur) 1 (string-width word)) width)
-              (setq cur (concat cur " " word)))
-             (t (push cur out)
-                (setq cur word))))
-          (push cur out))))
-    (nreverse out)))
-
-(defun emash-transcript-format-command-lines (cmd &optional width)
-  "Return `$ ' flagged display line(s) for shell command CMD.
-Long commands wrap with a hanging indent that lines up under the command
-text; continuation lines carry no prompt."
-  (let ((wrapped (emash-transcript--wrap-command
-                  (string-trim-right cmd)
-                  (or width (emash-transcript--command-wrap-width)))))
-    (cl-loop for line in wrapped
+(defun emash-transcript-format-command-lines (cmd)
+  "Return `$ '-flagged display lines for shell command CMD.
+Only the first line carries the prompt, later lines line up under the command
+text.  Each line is tagged with `emash-hang' so soft wrapping in a narrow
+window keeps the continuation under the command text instead of under `$ '."
+  (let ((logical (split-string (string-trim-right cmd) "\n")))
+    (cl-loop for line in logical
              for idx from 0
-             collect (if (zerop idx)
-                         (concat "  " (propertize "$ " 'face 'emash-tool-prompt-face)
-                                 line)
-                       (concat "    " line)))))
+             for body = (if (zerop idx)
+                            (concat "  "
+                                    (propertize "$ " 'face 'emash-tool-prompt-face)
+                                    line)
+                          (concat "    " line))
+             collect (propertize
+                      body 'emash-hang
+                      (if (zerop idx)
+                          2
+                        (max 0 (- (emash-transcript--leading-indent body) 2)))))))
 
 (cl-defun emash-transcript-format-tool-body
     (&key kind cmd raw-in out-text diff-body exit-code signal pending-note
-          footer-error width)
+          footer-error)
   "Build indented body string for a tool card using normalized attributes."
   (let ((lines nil)
         (trimmed-out (and (stringp out-text)
@@ -620,7 +580,7 @@ text; continuation lines carry no prompt."
     (cond
      ((equal kind "execute")
       (when (and (stringp cmd) (not (string-empty-p (string-trim cmd))))
-        (dolist (l (emash-transcript-format-command-lines cmd width))
+        (dolist (l (emash-transcript-format-command-lines cmd))
           (push l lines)))
       (when trimmed-out
         (push (propertize "  ────────────────────────────"
@@ -661,16 +621,12 @@ text; continuation lines carry no prompt."
     (when lines
       (string-join (nreverse lines) "\n"))))
 
-(defun emash-transcript-single-line-title (title &optional width)
-  "Return TITLE collapsed to one line and truncated to WIDTH columns.
+(defun emash-transcript-single-line-title (title)
+  "Return TITLE collapsed to a single line, or nil when TITLE is not a string.
 Backends such as `agy-emash' pass the whole command line as the card title;
-the full text stays visible in the card body, the header only needs a label."
+the header truncates it while rendering so the width follows the window."
   (when (stringp title)
-    (let* ((flat (replace-regexp-in-string "[ \t\n\r]+" " " (string-trim title)))
-           (max-width (or width (emash-transcript--available-width 10))))
-      (if (and (integerp max-width) (> (string-width flat) max-width))
-          (truncate-string-to-width flat max-width nil nil "…")
-        flat))))
+    (replace-regexp-in-string "[ \t\n\r]+" " " (string-trim title))))
 
 (cl-defun emash-transcript-upsert-tool-card
     (call-id &key title subtitle status body location status-note)
@@ -682,22 +638,17 @@ the full text stays visible in the card body, the header only needs a label."
   (setq emash-transcript--thought-id nil
         emash-transcript--thought-text "")
   (let* ((id (format "tool-%s" call-id))
-         (suffix (concat (or subtitle "") (or status-note "")))
-         ;; Leave room for the `▾ ', the status dot and the subtitle.
-         (title-width (or emash-transcript-tool-title-max-width
-                          (emash-transcript--available-width
-                           (+ 6 (string-width (substring-no-properties suffix))))))
          (header (concat (emash-transcript-tool-dot status)
                          " "
-                         (propertize (or (emash-transcript-single-line-title
-                                          title title-width)
-                                         "")
-                                     'face 'emash-tool-title-face)
-                         suffix)))
+                         (propertize (or (emash-transcript-single-line-title title) "")
+                                     'face 'emash-tool-title-face)))
+         ;; The suffix stays outside the truncatable header on purpose.
+         (suffix (concat (or subtitle "") (or status-note ""))))
     (emash-transcript--focus-fragment id)
     (emash-ui-upsert-fragment
      id
      :header header
+     :suffix suffix
      :body body
      :folded nil
      :location location)

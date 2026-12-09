@@ -318,18 +318,31 @@
     (should (string-match-p "^  OUT$" body))
     (should (string-match-p "^    ok$" body))))
 
-(ert-deftest emash-core-test-long-command-wrapping ()
-  "Verify long shell commands wrap under `$ ' and keep short ones intact."
+(defun emash-core-test--fragment-header-line (block-id)
+  "Return the header line text of fragment BLOCK-ID, without properties."
+  (let* ((bounds (emash-ui-find-fragment block-id))
+         (text (and bounds (buffer-substring-no-properties
+                            (car bounds) (cdr bounds)))))
+    (when text (car (split-string text "\n")))))
+
+(ert-deftest emash-core-test-long-command-hangs-under-prompt ()
+  "Verify long commands stay one logical line and hang after wrapping."
   (let* ((long-cmd (mapconcat #'identity (make-list 40 "arg") " "))
-         (lines (split-string (emash-transcript-format-tool-body
-                               :kind "execute" :cmd long-cmd :width 40)
-                              "\n")))
-    (should (> (length lines) 2))
-    (should (string-prefix-p "  $ arg" (car lines)))
-    ;; Continuations are only indented, they never repeat the prompt.
-    (should (cl-every (lambda (l) (string-prefix-p "    arg" l)) (cdr lines)))
-    (should-not (string-match-p "\\$ " (string-join (cdr lines) "\n")))
-    (should (cl-every (lambda (l) (<= (string-width l) 44)) lines)))
+         (body (emash-transcript-format-tool-body :kind "execute" :cmd long-cmd)))
+    ;; No hard wrapping: the window decides where lines break.
+    (should-not (string-match-p "\n" body))
+    (should (string-prefix-p "  $ arg" body))
+    (with-temp-buffer
+      (emash-mode)
+      (emash-transcript-upsert-tool-card
+       "c1" :title "run" :status "completed" :body body)
+      (let* ((buf (buffer-string))
+             (pos (string-match "arg arg" buf)))
+        (should pos)
+        ;; Command lines wrap 2 columns further right than ordinary body text.
+        (should (equal (substring-no-properties
+                        (get-text-property pos 'wrap-prefix))
+                       (concat "┆ " (make-string (+ emash-ui--body-wrap-cols 2) ?\s)))))))
   ;; Short commands keep the single-line form.
   (should (equal (emash-transcript-format-tool-body :kind "execute" :cmd "ls -l")
                  "  $ ls -l"))
@@ -340,29 +353,32 @@
                                "\n")
                  '("  $ for i in 1 2; do" "      echo $i" "    done"))))
 
-(ert-deftest emash-core-test-tool-header-title-single-line ()
-  "Verify long multi-line tool titles are collapsed and truncated in headers."
+(ert-deftest emash-core-test-header-follows-window-width ()
+  "Verify tool headers retruncate when the window width changes."
   (with-temp-buffer
     (emash-mode)
-    (let ((cmd (concat "cd /home/pandaye/aish/sources/rccpcangjie-worktrees/hotfix-721862-memory"
-                       " && git push origin hotfix-develop-sp-1.0R8P1-721862 && python3 -c '"
-                       "\nimport os, json, subprocess\n"
-                       (make-string 120 ?x))))
-      ;; Full command stays visible in the body, header stays one short line.
+    (let* ((cmd (concat "cd /home/pandaye/aish/sources/rccpcangjie-worktrees/hotfix-721862-memory"
+                        " && git push origin hotfix-develop-sp-1.0R8P1-721862 && python3 -c '"
+                        "\nimport os, json, subprocess\n"
+                        (make-string 120 ?x))))
       (emash-transcript-upsert-tool-card
        "c1" :title cmd :status "completed" :subtitle " (run_command)"
        :body (emash-transcript-format-tool-body :kind "execute" :cmd cmd))
-      (let* ((bounds (emash-ui-find-fragment "tool-c1"))
-             (lines (split-string (buffer-substring-no-properties
-                                   (car bounds) (cdr bounds))
-                                  "\n"))
-             (header (car lines)))
-        (should (string-prefix-p "▾ ● cd /home/pandaye/aish/" header))
-        (should (string-suffix-p " (run_command)" header))
-        (should (string-suffix-p "… (run_command)" header))
-        (should (<= (string-width header) 100))
-        (should (string-match-p "\\$ cd /home/pandaye/aish/" (buffer-string)))
-        (should (string-match-p "import os, json, subprocess" (buffer-string))))))
+      ;; Multi-line titles collapse to a single truncated header line.
+      (let ((wide (emash-core-test--fragment-header-line "tool-c1")))
+        (should (string-prefix-p "▾ ● cd /home/pandaye/aish/" wide))
+        (should (string-suffix-p "… (run_command)" wide))
+        (should (<= (string-width wide) 100))
+        (should (string-match-p "\$ cd /home/pandaye/aish/" (buffer-string)))
+        (should (string-match-p "import os, json, subprocess" (buffer-string)))
+        ;; A narrower window re-renders the header shorter without a reload.
+        (cl-letf (((symbol-function 'emash-ui--window-width)
+                   (lambda (&optional _window) 60)))
+          (emash-ui-refresh-fragments)
+          (let ((narrow (emash-core-test--fragment-header-line "tool-c1")))
+            (should (< (string-width narrow) (string-width wide)))
+            (should (string-suffix-p " (run_command)" narrow))
+            (should (string-suffix-p "… (run_command)" narrow)))))))
   ;; Short titles are untouched.
   (should (equal (emash-transcript-single-line-title "Read a.txt") "Read a.txt")))
 

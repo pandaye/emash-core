@@ -10,6 +10,8 @@
 ;; - Atomic fragment upsert preserving user fold state and window scroll anchor
 ;; - Collapsible headers (`RET' / `TAB'), programmatic `emash-ui-set-fold'
 ;;   for auto-focus, and `M-,' xref return navigation
+;; - Width-following rendering: headers retruncate and body lines rewrap after
+;;   a window resize (`emash-ui-refresh-fragments')
 ;; - Optional zero-dependency Hyperbole integration
 
 ;;; Code:
@@ -363,6 +365,44 @@ and `#L<line>' suffixes."
 Together with the `  ' base indent used by tool/thinking bodies this lands
 the body right after the `▸ ● ' header prefix.")
 
+(defconst emash-ui--body-wrap-cols
+  (+ 2 emash-ui-fragment-body-indent)
+  "Columns in front of a wrapped body line, measured after the rail.")
+
+(defcustom emash-ui-fragment-header-max-width nil
+  "Maximum display width of a fragment header.
+When nil, follow the width of the window showing the chat buffer, so a
+resize reshapes headers instead of leaving them at a stale width."
+  :type '(choice (const :tag "Follow window width" nil)
+                 (integer :tag "Fixed columns"))
+  :group 'emash)
+
+(defun emash-ui--window-width (&optional window)
+  "Return the body width of WINDOW, defaulting to 100 columns when detached."
+  (let ((wins (if (window-live-p window)
+                  (list window)
+                (get-buffer-window-list (current-buffer) nil t))))
+    (if wins (apply #'min (mapcar #'window-body-width wins)) 100)))
+
+(defun emash-ui-available-width (reserved &optional window)
+  "Return the width left in WINDOW after RESERVED columns (at least 40)."
+  (max 40 (- (emash-ui--window-width window) reserved)))
+
+(defun emash-ui--header-budget (suffix)
+  "Return the columns available for a header given its SUFFIX.
+Leaves room for the fold chevron, the status icon and a small margin."
+  (or emash-ui-fragment-header-max-width
+      (emash-ui-available-width
+       (+ 6 (string-width (substring-no-properties suffix))))))
+
+(defun emash-ui--fit-header (header suffix)
+  "Return HEADER truncated to the current header budget, followed by SUFFIX."
+  (let ((budget (emash-ui--header-budget suffix)))
+    (concat (if (> (string-width header) budget)
+                (truncate-string-to-width header budget nil nil "…")
+              header)
+            suffix)))
+
 (defun emash-ui--indent-body (text)
   "Indent every non-blank line of TEXT to the fragment body column."
   (let ((pad (make-string emash-ui-fragment-body-indent ?\s)))
@@ -374,7 +414,8 @@ the body right after the `▸ ● ' header prefix.")
 (defun emash-ui--render-fragment-text (state)
   "Build propertized fragment string from snapshot plist STATE."
   (let* ((block-id (plist-get state :id))
-         (header (or (plist-get state :header) ""))
+         (suffix (or (plist-get state :suffix) ""))
+         (header (emash-ui--fit-header (or (plist-get state :header) "") suffix))
          (body (plist-get state :body))
          (folded (plist-get state :folded))
          (location (plist-get state :location))
@@ -417,20 +458,37 @@ the body right after the `▸ ● ' header prefix.")
            'read-only t
            'front-sticky '(read-only)
            'rear-nonsticky '(read-only keymap mouse-face line-prefix wrap-prefix
-                             font-lock-face emash-fragment-header
+                             font-lock-face emash-fragment-header emash-hang
                              emash-block-id emash-fragment-state))
      full)
     ;; Align wrapped body lines under the body text, not under the header icon.
     (when (> (length body-text) 0)
       (add-text-properties
        (length header-line) (length full)
-       (list 'wrap-prefix (concat rail "    "))
-       full))
+       (list 'wrap-prefix (concat rail (make-string emash-ui--body-wrap-cols ?\s)))
+       full)
+      ;; Lines tagged with `emash-hang' hang further right after wrapping.
+      (let ((pos (length header-line))
+            (end (length full)))
+        (while (< pos end)
+          (let* ((next (or (next-single-property-change pos 'emash-hang full) end))
+                 (extra (get-text-property pos 'emash-hang full)))
+            (when (and (integerp extra) (> extra 0))
+              (add-text-properties
+               pos next
+               (list 'wrap-prefix
+                     (concat rail
+                             (make-string (+ emash-ui--body-wrap-cols extra) ?\s)))
+               full))
+            (setq pos next)))))
     full))
 
-(cl-defun emash-ui-upsert-fragment (block-id &key header body (folded t) location)
+(cl-defun emash-ui-upsert-fragment
+    (block-id &key header suffix body (folded t) location)
   "Insert or atomically update collapsible fragment BLOCK-ID.
-Preserves the user's manual fold toggle when updating an existing block."
+HEADER is stored untruncated so a window resize can reshape it; SUFFIX
+(subtitle, status note) always survives truncation.  Preserves the user's
+manual fold toggle when updating an existing block."
   (let* ((bounds (emash-ui-find-fragment block-id))
          (existing (and bounds
                         (get-text-property (car bounds)
@@ -440,6 +498,7 @@ Preserves the user's manual fold toggle when updating an existing block."
                              folded))
          (state (list :id block-id
                       :header header
+                      :suffix suffix
                       :body body
                       :folded effective-folded
                       :location location))
@@ -460,6 +519,72 @@ Preserves the user's manual fold toggle when updating an existing block."
               (emash-ui--index-put block-id start)
               (cons start (point)))))))))
 
+(defun emash-ui--replace-fragment (block-id state)
+  "Re-render fragment BLOCK-ID in place from STATE."
+  (let ((bounds (emash-ui-find-fragment block-id)))
+    (when bounds
+      (let ((rendered (emash-ui--render-fragment-text state)))
+        (emash-ui-with-transcript-write
+          (save-excursion
+            (atomic-change-group
+              (let ((start (car bounds)))
+                (delete-region start (cdr bounds))
+                (goto-char start)
+                (insert rendered)
+                (emash-ui--index-put block-id start)))))
+        t))))
+
+(defun emash-ui-refresh-fragments ()
+  "Re-render every fragment in the current buffer for the current width.
+Called after the window size changes so header truncation and soft wrapping
+follow the frame instead of the width that was current when the block landed."
+  (interactive)
+  (let ((ids nil)
+        (seen (make-hash-table :test 'equal)))
+    (save-excursion
+      (goto-char (point-min))
+      (while (< (point) (point-max))
+        (let* ((id (get-text-property (point) 'emash-block-id))
+               (next (or (next-single-property-change (point) 'emash-block-id)
+                         (point-max))))
+          (when (and id (not (gethash id seen)))
+            (puthash id t seen)
+            (push id ids))
+          (goto-char next))))
+    (dolist (id (nreverse ids))
+      (let ((bounds (emash-ui-find-fragment id)))
+        (when bounds
+          (let ((state (get-text-property (car bounds) 'emash-fragment-state)))
+            (when state
+              (emash-ui--replace-fragment id state))))))))
+
+(defvar-local emash-ui--refresh-timer nil
+  "Pending debounce timer that re-renders fragments after a resize.")
+
+(defun emash-ui--refresh-timer-fn (buffer)
+  "Re-render BUFFER's fragments once a resize has settled."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq emash-ui--refresh-timer nil)
+      (emash-ui-refresh-fragments))))
+
+(defun emash-ui-schedule-refresh (buffer)
+  "Schedule a debounced fragment re-render for BUFFER."
+  (with-current-buffer buffer
+    (unless (timerp emash-ui--refresh-timer)
+      (setq emash-ui--refresh-timer
+            (run-at-time 0.15 nil #'emash-ui--refresh-timer-fn buffer)))))
+
+(defun emash-ui--on-frame-size-change (frame)
+  "Re-render fragments in `emash-mode' buffers shown in FRAME."
+  (dolist (win (window-list frame 'nomini))
+    (let ((buf (window-buffer win)))
+      (when (and (buffer-live-p buf)
+                 (with-current-buffer buf (derived-mode-p 'emash-mode)))
+        (emash-ui-schedule-refresh buf)))))
+
+(add-hook 'window-size-change-functions #'emash-ui--on-frame-size-change)
+
 (defun emash-ui-toggle-fold-at-point (&optional event)
   "Toggle fold state of the fragment at point (or mouse EVENT)."
   (interactive (list last-input-event))
@@ -470,16 +595,11 @@ Preserves the user's manual fold toggle when updating an existing block."
     (when block-id
       (let* ((bounds (emash-ui-find-fragment block-id))
              (new-state (copy-sequence state))
-             (pos-offset (- (point) (car bounds))))
+             (start (car bounds))
+             (pos-offset (- (point) start)))
         (plist-put new-state :folded (not (plist-get state :folded)))
-        (emash-ui-with-transcript-write
-          (atomic-change-group
-            (let ((start (car bounds)))
-              (delete-region start (cdr bounds))
-              (goto-char start)
-              (insert (emash-ui--render-fragment-text new-state))
-              (emash-ui--index-put block-id start)
-              (goto-char (min (+ start pos-offset) (point-max))))))))))
+        (when (emash-ui--replace-fragment block-id new-state)
+          (goto-char (min (+ start pos-offset) (point-max))))))))
 
 (defun emash-ui-set-fold (block-id folded)
   "Set the fold state of fragment BLOCK-ID to FOLDED and re-render it.
@@ -489,17 +609,9 @@ Used by transcript auto-focus, which keeps only the newest block expanded."
          (state (and bounds (get-text-property (car bounds) 'emash-fragment-state))))
     (when (and state
                (not (eq (and (plist-get state :folded) t) (and folded t))))
-      (let ((new-state (copy-sequence state))
-            (start (car bounds)))
+      (let ((new-state (copy-sequence state)))
         (plist-put new-state :folded folded)
-        (emash-ui-with-transcript-write
-          (save-excursion
-            (atomic-change-group
-              (delete-region start (cdr bounds))
-              (goto-char start)
-              (insert (emash-ui--render-fragment-text new-state))
-              (emash-ui--index-put block-id start)))))
-      t)))
+        (emash-ui--replace-fragment block-id new-state)))))
 
 (defun emash-ui-open-location-at-point ()
   "Open the file location attached to the fragment at point, if any."
