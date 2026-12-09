@@ -8,7 +8,8 @@
 ;; Pure-text, terminal-safe UI primitives shared across `emash' backends:
 ;; - Faces tuned for both graphical and `emacs -nw' frames without SVG/PUA icons
 ;; - Atomic fragment upsert preserving user fold state and window scroll anchor
-;; - Collapsible headers (`RET' / `TAB') and `M-,' xref return navigation
+;; - Collapsible headers (`RET' / `TAB'), programmatic `emash-ui-set-fold'
+;;   for auto-focus, and `M-,' xref return navigation
 ;; - Optional zero-dependency Hyperbole integration
 
 ;;; Code:
@@ -459,6 +460,26 @@ Preserves the user's manual fold toggle when updating an existing block."
               (insert (emash-ui--render-fragment-text new-state))
               (emash-ui--index-put block-id start)
               (goto-char (min (+ start pos-offset) (point-max))))))))))
+
+(defun emash-ui-set-fold (block-id folded)
+  "Set the fold state of fragment BLOCK-ID to FOLDED and re-render it.
+Returns non-nil when the fragment exists and its state actually changed.
+Used by transcript auto-focus, which keeps only the newest block expanded."
+  (let* ((bounds (emash-ui-find-fragment block-id))
+         (state (and bounds (get-text-property (car bounds) 'emash-fragment-state))))
+    (when (and state
+               (not (eq (and (plist-get state :folded) t) (and folded t))))
+      (let ((new-state (copy-sequence state))
+            (start (car bounds)))
+        (plist-put new-state :folded folded)
+        (emash-ui-with-transcript-write
+          (save-excursion
+            (atomic-change-group
+              (delete-region start (cdr bounds))
+              (goto-char start)
+              (insert (emash-ui--render-fragment-text new-state))
+              (emash-ui--index-put block-id start)))))
+      t)))
 
 (defun emash-ui-open-location-at-point ()
   "Open the file location attached to the fragment at point, if any."

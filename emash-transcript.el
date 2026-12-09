@@ -9,7 +9,8 @@
 ;; - JSON/hash-table helpers (`emash-hash-get', `emash-ht')
 ;; - User messages (`┃ ' left rail), thinking blocks, 50ms coalesced
 ;;   assistant streaming, Markdown settlement, and `Copy' + token footer
-;; - Shared LCS unified diff builder and tool card formatting/upserts
+;; - Auto-focus of the newest thinking/tool fragment (older ones fold away)
+;; - Shared LCS unified diff builder, JSON argument formatting, and tool cards
 ;; - Replay turn slicer and mode-line formatter
 
 ;;; Code:
@@ -88,6 +89,10 @@ Press `C-u C-c C-r' in a chat buffer to temporarily load the full history."
 (defvar-local emash-transcript--thought-counter 0
   "Monotonic counter for thinking block IDs in this buffer.")
 
+(defvar-local emash-transcript--active-fragment nil
+  "Block ID of the newest thinking/tool fragment auto-expanded by the transcript.
+Older fragments are collapsed automatically once a newer one starts.")
+
 (defvar-local emash-transcript--tools nil
   "Hash-table mapping tool/call ID to stored tool state or snapshot.")
 
@@ -142,6 +147,7 @@ Press `C-u C-c C-r' in a chat buffer to temporarily load the full history."
         emash-transcript--thought-id nil
         emash-transcript--thought-text ""
         emash-transcript--thought-counter 0
+        emash-transcript--active-fragment nil
         emash-transcript--tools (make-hash-table :test 'equal)
         emash-transcript--last-user-text nil
         emash-transcript--last-block-kind nil)
@@ -241,6 +247,18 @@ Press `C-u C-c C-r' in a chat buffer to temporarily load the full history."
         (insert (propertize "\n" 'read-only t 'rear-nonsticky '(read-only)))))
     (setq emash-transcript--last-block-kind 'user)))
 
+;;; Active fragment auto-focus
+
+(defun emash-transcript--focus-fragment (block-id)
+  "Mark fragment BLOCK-ID as the newest active block and collapse the previous one.
+The active block is rendered expanded by its caller; a manual `TAB'/`RET'
+toggle on it is preserved until the next block starts streaming."
+  (unless (equal block-id emash-transcript--active-fragment)
+    (let ((prev emash-transcript--active-fragment))
+      (setq emash-transcript--active-fragment block-id)
+      (when prev
+        (emash-ui-set-fold prev t)))))
+
 ;;; Thinking blocks
 
 (defun emash-transcript--thought-preview (text)
@@ -279,9 +297,10 @@ Press `C-u C-c C-r' in a chat buffer to temporarily load the full history."
                                       (emash-transcript-truncate-output
                                        (string-trim emash-transcript--thought-text))))
                              'face 'emash-meta-face)))
+      (emash-transcript--focus-fragment emash-transcript--thought-id)
       (emash-ui-upsert-fragment
        emash-transcript--thought-id
-       :header header :body body :folded t)
+       :header header :body body :folded nil)
       (setq emash-transcript--last-block-kind 'process))))
 
 ;;; Tool dots, LCS diffs, and shared tool cards
@@ -440,6 +459,95 @@ When SEP-BETWEEN-P is non-nil, inserts `⋯' between distinct hunks without path
       (emash-transcript-truncate-output
        (string-join (nreverse lines) "\n")))))
 
+;;; Tool argument (JSON) display
+
+(defun emash-transcript--json-scalar (value)
+  "Return a display string for scalar JSON-ish VALUE."
+  (cond
+   ((stringp value) value)
+   ((eq value t) "true")
+   ((eq value :false) "false")
+   ((or (null value) (eq value :null)) "null")
+   ((numberp value) (number-to-string value))
+   ((keywordp value) (substring (symbol-name value) 1))
+   ((symbolp value) (symbol-name value))
+   (t (format "%s" value))))
+
+(defun emash-transcript--json-key-order (obj)
+  "Return hash table OBJ's keys sorted by display name for stable cards."
+  (sort (hash-table-keys obj)
+        (lambda (a b)
+          (string< (emash-transcript--json-scalar a)
+                   (emash-transcript--json-scalar b)))))
+
+(defun emash-transcript--json-block-p (value)
+  "Return non-nil when VALUE should be rendered as an indented block."
+  (or (and (hash-table-p value) (> (hash-table-count value) 0))
+      (and (vectorp value) (> (length value) 0)
+           (cl-some #'emash-transcript--json-block-p (append value nil)))))
+
+(defun emash-transcript--json-inline (value)
+  "Return a single-line display string for JSON-ish VALUE."
+  (cond
+   ((hash-table-p value)
+    (concat "{"
+            (string-join
+             (cl-loop for key in (emash-transcript--json-key-order value)
+                      collect (format "%s: %s"
+                                      (emash-transcript--json-scalar key)
+                                      (emash-transcript--json-inline
+                                       (gethash key value))))
+             ", ")
+            "}"))
+   ((and (vectorp value) (not (stringp value)))
+    (concat "[" (string-join (mapcar #'emash-transcript--json-inline
+                                     (append value nil))
+                             ", ") "]"))
+   ((stringp value)
+    (replace-regexp-in-string "[ \t\n\r]+" " " (string-trim value)))
+   (t (emash-transcript--json-scalar value))))
+
+(defun emash-transcript--json-arg-lines (value indent)
+  "Return display lines for JSON-ish VALUE, prefixed by INDENT spaces.
+One key per line; multi-line strings and nested objects get nested blocks."
+  (let ((pad (make-string indent ?\s))
+        (child (+ indent 2)))
+    (cond
+     ((and (hash-table-p value) (> (hash-table-count value) 0))
+      (cl-loop for key in (emash-transcript--json-key-order value)
+               append (let ((name (emash-transcript--json-scalar key))
+                            (val (gethash key value)))
+                        (cond
+                         ((emash-transcript--json-block-p val)
+                          (cons (format "%s%s:" pad name)
+                                (emash-transcript--json-arg-lines val child)))
+                         ((and (stringp val) (string-match-p "\n" (string-trim val)))
+                          (cons (format "%s%s:" pad name)
+                                (mapcar (lambda (line)
+                                          (concat (make-string child ?\s)
+                                                  (string-trim-right line "\r")))
+                                        (split-string (string-trim val) "\n"))))
+                         (t (list (format "%s%s: %s" pad name
+                                          (emash-transcript--json-inline val))))))))
+     ((and (vectorp value) (not (stringp value)))
+      (cl-loop for item across value
+               append (if (emash-transcript--json-block-p item)
+                          (let ((sub (emash-transcript--json-arg-lines item child)))
+                            (cons (concat pad "- "
+                                          (string-remove-prefix
+                                           (make-string child ?\s) (car sub)))
+                                  (cdr sub)))
+                        (list (format "%s- %s" pad
+                                      (emash-transcript--json-inline item))))))
+     (t (list (concat pad (emash-transcript--json-inline value)))))))
+
+(defun emash-transcript-format-json-args (args)
+  "Format tool ARGS hash table as indented multi-line text for a card body.
+Keys are sorted so a card does not reshuffle while a tool is running."
+  (when (and (hash-table-p args) (> (hash-table-count args) 0))
+    (emash-transcript-truncate-output
+     (string-join (emash-transcript--json-arg-lines args 0) "\n"))))
+
 (cl-defun emash-transcript-format-tool-body
     (&key kind cmd raw-in out-text diff-body exit-code signal pending-note footer-error)
   "Build indented body string for a tool card using normalized attributes."
@@ -476,14 +584,14 @@ When SEP-BETWEEN-P is non-nil, inserts `⋯' between distinct hunks without path
         (dolist (l (split-string (string-trim-right trimmed-out) "\n"))
           (push (concat "  " (string-trim-right l "\r")) lines))))
      (t
-      (when (and (hash-table-p raw-in) (> (hash-table-count raw-in) 0))
-        (push (concat (propertize "  IN  " 'face 'emash-meta-face)
-                      (json-serialize raw-in))
-              lines))
+      (when-let* ((args-text (emash-transcript-format-json-args raw-in)))
+        (push (propertize "  IN" 'face 'emash-meta-face) lines)
+        (dolist (l (split-string args-text "\n"))
+          (push (concat "    " l) lines)))
       (when trimmed-out
         (push (propertize "  OUT" 'face 'emash-meta-face) lines)
         (dolist (l (split-string (string-trim-right trimmed-out) "\n"))
-          (push (concat "  " (string-trim-right l "\r")) lines)))))
+          (push (concat "    " (string-trim-right l "\r")) lines)))))
     (when pending-note
       (push (propertize pending-note 'face 'emash-tool-pending-face) lines))
     (when (and (stringp footer-error) (not (string-empty-p footer-error)))
@@ -500,16 +608,18 @@ When SEP-BETWEEN-P is non-nil, inserts `⋯' between distinct hunks without path
       (emash-transcript-ensure-blank-line)))
   (setq emash-transcript--thought-id nil
         emash-transcript--thought-text "")
-  (let ((header (concat (emash-transcript-tool-dot status)
-                        " "
-                        (propertize title 'face 'emash-tool-title-face)
-                        (or subtitle "")
-                        (or status-note ""))))
+  (let* ((id (format "tool-%s" call-id))
+         (header (concat (emash-transcript-tool-dot status)
+                         " "
+                         (propertize title 'face 'emash-tool-title-face)
+                         (or subtitle "")
+                         (or status-note ""))))
+    (emash-transcript--focus-fragment id)
     (emash-ui-upsert-fragment
-     (format "tool-%s" call-id)
+     id
      :header header
      :body body
-     :folded t
+     :folded nil
      :location location)
     (setq emash-transcript--last-block-kind 'process)))
 

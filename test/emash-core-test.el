@@ -139,6 +139,11 @@
        "c1" :title "Edit a.txt" :status "completed" :body diff :location "/tmp/a.txt"))
     (let ((tb (emash-ui-find-fragment "tool-c1")))
       (should tb)
+      ;; The newest card is auto-expanded, so the first toggle folds it.
+      (should (string-match-p "- old" (buffer-string)))
+      (goto-char (car tb))
+      (emash-ui-toggle-fold-at-point)
+      (should-not (string-match-p "- old" (buffer-string)))
       (goto-char (car tb))
       (emash-ui-toggle-fold-at-point))
     (emash-transcript-assistant-chunk "Done **bold**.")
@@ -232,6 +237,67 @@
       (should (eq (get-text-property eol1 'keymap) emash-ui-header-map))
       (should (eq (get-text-property (car b2) 'mouse-face) 'highlight))
       (should (= (next-single-property-change (car b1) 'mouse-face) eol1)))))
+
+(defun emash-core-test--fragment-expanded-p (block-id)
+  "Return non-nil when fragment BLOCK-ID exists and is not folded."
+  (let ((bounds (emash-ui-find-fragment block-id)))
+    (and bounds
+         (not (plist-get (get-text-property (car bounds) 'emash-fragment-state)
+                         :folded)))))
+
+(ert-deftest emash-core-test-auto-expand-active-fragment ()
+  "Verify only the newest thinking/tool fragment is auto-expanded."
+  (with-temp-buffer
+    (emash-mode)
+    (emash-transcript-thought-chunk "first thought")
+    (should (emash-core-test--fragment-expanded-p "thought-1"))
+    ;; A newer card folds the thinking block and expands itself.
+    (emash-transcript-upsert-tool-card "c1" :title "Read a" :status "in_progress"
+                                       :body "  body one")
+    (should (emash-core-test--fragment-expanded-p "tool-c1"))
+    (should-not (emash-core-test--fragment-expanded-p "thought-1"))
+    (should (string-match-p "body one" (buffer-string)))
+    ;; Streaming the same card again keeps its expanded state.
+    (emash-transcript-upsert-tool-card "c1" :title "Read a" :status "completed"
+                                       :body "  body one")
+    (should (emash-core-test--fragment-expanded-p "tool-c1"))
+    ;; A manual collapse on the active card survives later updates.
+    (goto-char (car (emash-ui-find-fragment "tool-c1")))
+    (emash-ui-toggle-fold-at-point)
+    (emash-transcript-upsert-tool-card "c1" :title "Read a" :status "completed"
+                                       :body "  body one")
+    (should-not (emash-core-test--fragment-expanded-p "tool-c1"))
+    ;; The next card folds the previous one again.
+    (emash-transcript-upsert-tool-card "c2" :title "Read b" :status "in_progress"
+                                       :body "  body two")
+    (should (emash-core-test--fragment-expanded-p "tool-c2"))
+    (should-not (emash-core-test--fragment-expanded-p "tool-c1"))))
+
+(ert-deftest emash-core-test-json-args-formatting ()
+  "Verify tool arguments render as stable multi-line key/value blocks."
+  (let* ((args (emash-ht "command" "grep foo /var/log/messages"
+                         "host" "10.1.2.3"
+                         "opts" (vector (emash-ht "retries" 2))
+                         "script" "line one\n  indented\n"))
+         (txt (emash-transcript-format-json-args args)))
+    (should (equal (split-string txt "\n")
+                   '("command: grep foo /var/log/messages"
+                     "host: 10.1.2.3"
+                     "opts:"
+                     "  - retries: 2"
+                     "script:"
+                     "  line one"
+                     "    indented"))))
+  (should-not (emash-transcript-format-json-args nil))
+  (should-not (emash-transcript-format-json-args (make-hash-table :test 'equal)))
+  (let ((body (emash-transcript-format-tool-body
+               :kind "other" :raw-in (emash-ht "server" "rcos-ssh" "tool" "rcos_ssh")
+               :out-text "ok")))
+    (should (string-match-p "^  IN$" body))
+    (should (string-match-p "^    server: rcos-ssh$" body))
+    (should (string-match-p "^    tool: rcos_ssh$" body))
+    (should (string-match-p "^  OUT$" body))
+    (should (string-match-p "^    ok$" body))))
 
 (provide 'emash-core-test)
 ;;; emash-core-test.el ends here
