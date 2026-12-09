@@ -382,5 +382,26 @@
   ;; Short titles are untouched.
   (should (equal (emash-transcript-single-line-title "Read a.txt") "Read a.txt")))
 
+(ert-deftest emash-core-test-thinking-coalesced ()
+  "Verify reasoning deltas are coalesced instead of re-rendered per token."
+  (with-temp-buffer
+    (emash-mode)
+    (dotimes (i 40) (emash-transcript-thought-chunk (format "chunk-%d " i)))
+    ;; The first delta opens the fragment synchronously; the rest queue up.
+    (should (string-match-p "chunk-0" (buffer-string)))
+    (should-not (string-match-p "chunk-39" (buffer-string)))
+    (should (timerp emash-transcript--thought-timer))
+    ;; A flush (tool card, reply, end of turn) renders everything at once.
+    (emash-transcript-flush-thought)
+    (should (string-match-p "chunk-0" (buffer-string)))
+    (should (string-match-p "chunk-39" (buffer-string)))
+    (should-not (timerp emash-transcript--thought-timer))
+    (should (emash-core-test--fragment-expanded-p "thought-1"))
+    ;; Only one thinking fragment, however many deltas arrived.
+    (let ((count 0))
+      (goto-char (point-min))
+      (while (search-forward "✶ Think" nil t) (setq count (1+ count)))
+      (should (= count 1)))))
+
 (provide 'emash-core-test)
 ;;; emash-core-test.el ends here

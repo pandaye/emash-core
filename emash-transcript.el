@@ -10,6 +10,7 @@
 ;; - User messages (`┃ ' left rail), thinking blocks, 50ms coalesced
 ;;   assistant streaming, Markdown settlement, and `Copy' + token footer
 ;; - Auto-focus of the newest thinking/tool fragment (older ones fold away)
+;; - Timer-coalesced thinking deltas, so long reasoning streams stay responsive
 ;; - Shared LCS unified diff builder, JSON argument formatting, and tool cards
 ;;   (headers, commands and JSON values are laid out so a window resize
 ;;   rewraps/retruncates them instead of freezing the width at render time)
@@ -32,6 +33,13 @@
 When exceeded, head and tail are preserved with a truncation marker."
   :type '(choice (integer :tag "Max characters")
                  (const :tag "Unlimited" nil))
+  :group 'emash)
+
+(defcustom emash-transcript-thought-refresh-interval 0.12
+  "Seconds between thinking re-renders while reasoning streams in.
+Reasoning arrives token by token; re-rendering the fragment for every delta
+freezes the buffer on long thinking, so deltas are coalesced on a timer."
+  :type 'number
   :group 'emash)
 
 (defcustom emash-max-replay-turns 20
@@ -91,6 +99,12 @@ Press `C-u C-c C-r' in a chat buffer to temporarily load the full history."
 (defvar-local emash-transcript--thought-counter 0
   "Monotonic counter for thinking block IDs in this buffer.")
 
+(defvar-local emash-transcript--thought-pending nil
+  "Reversed list of thinking deltas not yet rendered into the fragment.")
+
+(defvar-local emash-transcript--thought-timer nil
+  "Pending coalesce timer for thinking re-renders.")
+
 (defvar-local emash-transcript--active-fragment nil
   "Block ID of the newest thinking/tool fragment auto-expanded by the transcript.
 Older fragments are collapsed automatically once a newer one starts.")
@@ -139,6 +153,8 @@ Older fragments are collapsed automatically once a newer one starts.")
   "Reset all buffer-local transcript state for a fresh or reloaded buffer."
   (when (timerp emash-transcript--stream-timer)
     (cancel-timer emash-transcript--stream-timer))
+  (when (timerp emash-transcript--thought-timer)
+    (cancel-timer emash-transcript--thought-timer))
   (emash-ui-reset-index)
   (setq emash-transcript--busy nil
         emash-transcript--replaying nil
@@ -148,6 +164,8 @@ Older fragments are collapsed automatically once a newer one starts.")
         emash-transcript--stream-timer nil
         emash-transcript--thought-id nil
         emash-transcript--thought-text ""
+        emash-transcript--thought-pending nil
+        emash-transcript--thought-timer nil
         emash-transcript--thought-counter 0
         emash-transcript--active-fragment nil
         emash-transcript--tools (make-hash-table :test 'equal)
@@ -222,6 +240,7 @@ Older fragments are collapsed automatically once a newer one starts.")
 
 (defun emash-transcript-user-message (text)
   "Insert user-authored TEXT with a terminal-safe `┃ ' left rail."
+  (emash-transcript-flush-thought)
   (emash-transcript-flush-stream t)
   (setq emash-transcript--thought-id nil
         emash-transcript--thought-text "")
@@ -269,34 +288,76 @@ toggle on it is preserved until the next block starts streaming."
 
 ;;; Thinking blocks
 
+(defun emash-transcript--thought-header ()
+  "Return the static thinking fragment header."
+  (concat (propertize "✶" 'face 'emash-thinking-face)
+          " "
+          (propertize "Think" 'face 'emash-tool-title-face)))
+
+(defun emash-transcript--render-thought ()
+  "Render accumulated thinking deltas into the active fragment, once."
+  (when (timerp emash-transcript--thought-timer)
+    (cancel-timer emash-transcript--thought-timer)
+    (setq emash-transcript--thought-timer nil))
+  (when (and emash-transcript--thought-id emash-transcript--thought-pending)
+    (setq emash-transcript--thought-text
+          (concat emash-transcript--thought-text
+                  (string-join (nreverse emash-transcript--thought-pending) ""))
+          emash-transcript--thought-pending nil)
+    (let* ((id emash-transcript--thought-id)
+           ;; A late tick must not steal focus back from a newer block.
+           (current (or (null emash-transcript--active-fragment)
+                        (equal emash-transcript--active-fragment id)))
+           (body (propertize (concat "  "
+                                     (replace-regexp-in-string
+                                      "\n" "\n  "
+                                      (emash-transcript-truncate-output
+                                       (string-trim emash-transcript--thought-text))))
+                             'face 'emash-meta-face)))
+      (when current
+        (emash-transcript--focus-fragment id))
+      (emash-ui-upsert-fragment
+       id :header (emash-transcript--thought-header) :body body :folded nil)
+      (when current
+        (setq emash-transcript--last-block-kind 'process)))))
+
+(defun emash-transcript--thought-timer-fn (buffer)
+  "Render pending thinking in BUFFER once the coalesce interval elapsed."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (setq emash-transcript--thought-timer nil)
+      (emash-transcript--render-thought))))
+
+(defun emash-transcript-flush-thought ()
+  "Render any queued thinking deltas immediately.
+Called before the transcript switches to a tool card, the reply, or a new
+user turn, so no reasoning text is lost when the fragment is finalized."
+  (emash-transcript--render-thought))
+
 (defun emash-transcript-thought-chunk (text)
-  "Append thinking delta TEXT to the active thinking fragment."
+  "Queue thinking delta TEXT for the active thinking fragment.
+Deltas are coalesced onto `emash-transcript-thought-refresh-interval' before
+the fragment is re-rendered, which keeps long reasoning streams responsive."
   (when (and (stringp text) (not (string-empty-p text)))
     (when (eq emash-transcript--last-block-kind 'assistant)
       (emash-transcript-flush-stream t)
       (emash-transcript-ensure-blank-line))
-    (unless emash-transcript--thought-id
-      (setq emash-transcript--thought-counter
-            (1+ emash-transcript--thought-counter)
-            emash-transcript--thought-id
-            (format "thought-%d" emash-transcript--thought-counter)
-            emash-transcript--thought-text ""))
-    (setq emash-transcript--thought-text
-          (concat emash-transcript--thought-text text))
-    (let ((header (concat (propertize "✶" 'face 'emash-thinking-face)
-                          " "
-                          (propertize "Think" 'face 'emash-tool-title-face)))
-          (body (propertize (concat "  "
-                                    (replace-regexp-in-string
-                                     "\n" "\n  "
-                                     (emash-transcript-truncate-output
-                                      (string-trim emash-transcript--thought-text))))
-                            'face 'emash-meta-face)))
-      (emash-transcript--focus-fragment emash-transcript--thought-id)
-      (emash-ui-upsert-fragment
-       emash-transcript--thought-id
-       :header header :body body :folded nil)
-      (setq emash-transcript--last-block-kind 'process))))
+    (let ((fresh (null emash-transcript--thought-id)))
+      (when fresh
+        (setq emash-transcript--thought-counter
+              (1+ emash-transcript--thought-counter)
+              emash-transcript--thought-id
+              (format "thought-%d" emash-transcript--thought-counter)
+              emash-transcript--thought-text ""))
+      (push text emash-transcript--thought-pending)
+      ;; Show the header right away, then coalesce the stream.
+      (if fresh
+          (emash-transcript--render-thought)
+        (unless (timerp emash-transcript--thought-timer)
+          (setq emash-transcript--thought-timer
+                (run-at-time emash-transcript-thought-refresh-interval nil
+                             #'emash-transcript--thought-timer-fn
+                             (current-buffer))))))))
 
 ;;; Tool dots, LCS diffs, and shared tool cards
 
@@ -631,6 +692,7 @@ the header truncates it while rendering so the width follows the window."
 (cl-defun emash-transcript-upsert-tool-card
     (call-id &key title subtitle status body location status-note)
   "Flush stream if needed, then upsert collapsible tool fragment for CALL-ID."
+  (emash-transcript-flush-thought)
   (let ((was-assistant (eq emash-transcript--last-block-kind 'assistant)))
     (emash-transcript-flush-stream t)
     (when was-assistant
@@ -686,6 +748,7 @@ the header truncates it while rendering so the width follows the window."
 (defun emash-transcript-assistant-chunk (text)
   "Queue assistant text delta TEXT for coalesced insertion."
   (when (and (stringp text) (not (string-empty-p text)))
+    (emash-transcript-flush-thought)
     (emash-transcript--close-active-fragment)
     (setq emash-transcript--thought-id nil
           emash-transcript--thought-text "")
@@ -727,6 +790,7 @@ the header truncates it while rendering so the width follows the window."
   "Finalize the active turn, render Markdown, and paint reply footer.
 NORMAL-STOPS is a list of stop reason strings that should not paint a badge."
   (let ((raw-copy emash-transcript--stream-raw))
+    (emash-transcript-flush-thought)
     (emash-transcript-flush-stream t)
     (setq emash-transcript--busy nil
           emash-transcript--stream-raw ""
@@ -774,6 +838,7 @@ NORMAL-STOPS is a list of stop reason strings that should not paint a badge."
 
 (defun emash-transcript-error (text)
   "Render a standalone error notice TEXT in the transcript."
+  (emash-transcript-flush-thought)
   (emash-transcript-flush-stream t)
   (setq emash-transcript--busy nil)
   (emash-ui-with-transcript-write
