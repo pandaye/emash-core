@@ -358,6 +358,19 @@ and `#L<line>' suffixes."
         (setq pos next))))
   str)
 
+(defconst emash-ui-fragment-body-indent 2
+  "Extra columns added before every fragment body line.
+Together with the `  ' base indent used by tool/thinking bodies this lands
+the body right after the `▸ ● ' header prefix.")
+
+(defun emash-ui--indent-body (text)
+  "Indent every non-blank line of TEXT to the fragment body column."
+  (let ((pad (make-string emash-ui-fragment-body-indent ?\s)))
+    (mapconcat (lambda (line)
+                 (if (string-empty-p (string-trim line)) "" (concat pad line)))
+               (split-string text "\n")
+               "\n")))
+
 (defun emash-ui--render-fragment-text (state)
   "Build propertized fragment string from snapshot plist STATE."
   (let* ((block-id (plist-get state :id))
@@ -390,7 +403,8 @@ and `#L<line>' suffixes."
                        'emash-fragment-header t)))
          (body-text
           (if (and has-body (not folded))
-              (concat body (if (string-suffix-p "\n" body) "" "\n"))
+              (concat (emash-ui--indent-body body)
+                      (if (string-suffix-p "\n" body) "" "\n"))
             ""))
          (full (emash-ui--mirror-font-lock-face
                 (concat header-line body-text))))
@@ -406,6 +420,12 @@ and `#L<line>' suffixes."
                              font-lock-face emash-fragment-header
                              emash-block-id emash-fragment-state))
      full)
+    ;; Align wrapped body lines under the body text, not under the header icon.
+    (when (> (length body-text) 0)
+      (add-text-properties
+       (length header-line) (length full)
+       (list 'wrap-prefix (concat rail "    "))
+       full))
     full))
 
 (cl-defun emash-ui-upsert-fragment (block-id &key header body (folded t) location)

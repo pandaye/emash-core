@@ -265,6 +265,13 @@
     (should-not (emash-core-test--fragment-expanded-p "thought-1"))
     (should (string-match-p "^▸ ✶ Think\n" (buffer-string)))
     (should-not (string-match-p "first thought" (buffer-string)))
+    ;; Card bodies are indented past the `▸ ● ' header prefix, and wrapped
+    ;; body lines align under the body text instead of under the header icon.
+    (should (string-match-p "^    body one$" (buffer-string)))
+    (should (equal (substring-no-properties
+                    (get-text-property (1+ (string-match "body one" (buffer-string)))
+                                       'wrap-prefix))
+                   (concat "┆ " "    ")))
     (should (string-match-p "body one" (buffer-string)))
     ;; Streaming the same card again keeps its expanded state.
     (emash-transcript-upsert-tool-card "c1" :title "Read a" :status "completed"
