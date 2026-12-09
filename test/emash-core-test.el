@@ -163,6 +163,26 @@
       (should (string-match-p "100 tok (20 out)" txt))
       (should (string-match-p "Copy" txt)))))
 
+(ert-deftest emash-core-test-read-file-tool-body-omits-output ()
+  "Verify file-read cards keep their input but omit bulky file contents."
+  (let ((raw-in (make-hash-table :test 'equal)))
+    (puthash "file_path" "/tmp/example.el" raw-in)
+    (let ((body (emash-transcript-format-tool-body
+                 :kind "read" :raw-in raw-in :out-text "file contents")))
+      (should (string-match-p "IN" body))
+      (should (string-match-p "/tmp/example.el" body))
+      (should-not (string-match-p "OUT" body))
+      (should-not (string-match-p "file contents" body)))))
+
+(ert-deftest emash-core-test-non-file-read-tool-body-keeps-output ()
+  "Verify read-kind tools that are not file reads still show their output."
+  (let ((raw-in (make-hash-table :test 'equal)))
+    (puthash "url" "https://example.com" raw-in)
+    (let ((body (emash-transcript-format-tool-body
+                 :kind "read" :raw-in raw-in :out-text "page contents")))
+      (should (string-match-p "OUT" body))
+      (should (string-match-p "page contents" body)))))
+
 (ert-deftest emash-core-test-composer-history-capf-safety-and-queue ()
   "Verify composer history, `@` file & `/` CAPFs, safety rules, and queue."
   (let* ((tmp-dir (file-name-as-directory (make-temp-file "emash-core-" t)))

@@ -631,13 +631,21 @@ window keeps the continuation under the command text instead of under `$ '."
                       (if (zerop idx)
                           2
                         (max 0 (- (emash-transcript--leading-indent body) 2)))))))
+(defun emash-transcript--read-file-tool-p (kind raw-in)
+  "Return non-nil when KIND and RAW-IN describe a file read, not a web fetch."
+  (and (equal kind "read")
+       (not (and (hash-table-p raw-in)
+                 (or (emash-hash-get raw-in "url")
+                     (emash-hash-get raw-in "URL"))))))
 
 (cl-defun emash-transcript-format-tool-body
     (&key kind cmd raw-in out-text diff-body exit-code signal pending-note
           footer-error)
   "Build indented body string for a tool card using normalized attributes."
-  (let ((lines nil)
-        (trimmed-out (and (stringp out-text)
+  (let* ((lines nil)
+         (read-file-p (emash-transcript--read-file-tool-p kind raw-in))
+         (trimmed-out (and (not read-file-p)
+                          (stringp out-text)
                           (not (string-empty-p (string-trim out-text)))
                           (emash-transcript-truncate-output out-text))))
     (cond
