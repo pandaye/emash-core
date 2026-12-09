@@ -47,6 +47,15 @@ one-liners wrap instead of running off the edge."
                  (integer :tag "Fixed columns"))
   :group 'emash)
 
+(defcustom emash-transcript-tool-title-max-width nil
+  "Maximum display width of a tool card header title.
+When nil, follow the window width of the chat buffer. Long multi-line titles
+(e.g. a whole shell command) are collapsed to one line and truncated, the
+full text stays visible in the card body."
+  :type '(choice (const :tag "Follow window width" nil)
+                 (integer :tag "Fixed columns"))
+  :group 'emash)
+
 ;;; Hash-table / alist helpers
 
 (defun emash-hash-get (obj key &optional default)
@@ -549,16 +558,21 @@ Keys are sorted so a card does not reshuffle while a tool is running."
     (emash-transcript-truncate-output
      (string-join (emash-transcript--json-arg-lines args 0) "\n"))))
 
+(defun emash-transcript--window-width (&optional window)
+  "Return the body width of the chat WINDOW, defaulting to 100 columns."
+  (let ((wins (if (window-live-p window)
+                  (list window)
+                (get-buffer-window-list (current-buffer) nil t))))
+    (if wins (apply #'min (mapcar #'window-body-width wins)) 100)))
+
+(defun emash-transcript--available-width (reserved &optional window)
+  "Return width left for content in WINDOW after RESERVED columns."
+  (max 40 (- (emash-transcript--window-width window) reserved)))
+
 (defun emash-transcript--command-wrap-width (&optional window)
   "Return the body width usable for a wrapped command in WINDOW."
   (or emash-transcript-command-wrap-width
-      (let* ((wins (if (window-live-p window)
-                       (list window)
-                     (get-buffer-window-list (current-buffer) nil t)))
-             (cols (if wins
-                       (apply #'min (mapcar #'window-body-width wins))
-                     100)))
-        (max 40 (- cols 8)))))
+      (emash-transcript--available-width 8 window)))
 
 (defun emash-transcript--wrap-command (text width)
   "Return TEXT split into lines no wider than WIDTH, breaking at spaces.
@@ -647,6 +661,17 @@ text; continuation lines carry no prompt."
     (when lines
       (string-join (nreverse lines) "\n"))))
 
+(defun emash-transcript-single-line-title (title &optional width)
+  "Return TITLE collapsed to one line and truncated to WIDTH columns.
+Backends such as `agy-emash' pass the whole command line as the card title;
+the full text stays visible in the card body, the header only needs a label."
+  (when (stringp title)
+    (let* ((flat (replace-regexp-in-string "[ \t\n\r]+" " " (string-trim title)))
+           (max-width (or width (emash-transcript--available-width 10))))
+      (if (and (integerp max-width) (> (string-width flat) max-width))
+          (truncate-string-to-width flat max-width nil nil "…")
+        flat))))
+
 (cl-defun emash-transcript-upsert-tool-card
     (call-id &key title subtitle status body location status-note)
   "Flush stream if needed, then upsert collapsible tool fragment for CALL-ID."
@@ -657,11 +682,18 @@ text; continuation lines carry no prompt."
   (setq emash-transcript--thought-id nil
         emash-transcript--thought-text "")
   (let* ((id (format "tool-%s" call-id))
+         (suffix (concat (or subtitle "") (or status-note "")))
+         ;; Leave room for the `▾ ', the status dot and the subtitle.
+         (title-width (or emash-transcript-tool-title-max-width
+                          (emash-transcript--available-width
+                           (+ 6 (string-width (substring-no-properties suffix))))))
          (header (concat (emash-transcript-tool-dot status)
                          " "
-                         (propertize title 'face 'emash-tool-title-face)
-                         (or subtitle "")
-                         (or status-note ""))))
+                         (propertize (or (emash-transcript-single-line-title
+                                          title title-width)
+                                         "")
+                                     'face 'emash-tool-title-face)
+                         suffix)))
     (emash-transcript--focus-fragment id)
     (emash-ui-upsert-fragment
      id

@@ -340,5 +340,31 @@
                                "\n")
                  '("  $ for i in 1 2; do" "      echo $i" "    done"))))
 
+(ert-deftest emash-core-test-tool-header-title-single-line ()
+  "Verify long multi-line tool titles are collapsed and truncated in headers."
+  (with-temp-buffer
+    (emash-mode)
+    (let ((cmd (concat "cd /home/pandaye/aish/sources/rccpcangjie-worktrees/hotfix-721862-memory"
+                       " && git push origin hotfix-develop-sp-1.0R8P1-721862 && python3 -c '"
+                       "\nimport os, json, subprocess\n"
+                       (make-string 120 ?x))))
+      ;; Full command stays visible in the body, header stays one short line.
+      (emash-transcript-upsert-tool-card
+       "c1" :title cmd :status "completed" :subtitle " (run_command)"
+       :body (emash-transcript-format-tool-body :kind "execute" :cmd cmd))
+      (let* ((bounds (emash-ui-find-fragment "tool-c1"))
+             (lines (split-string (buffer-substring-no-properties
+                                   (car bounds) (cdr bounds))
+                                  "\n"))
+             (header (car lines)))
+        (should (string-prefix-p "▾ ● cd /home/pandaye/aish/" header))
+        (should (string-suffix-p " (run_command)" header))
+        (should (string-suffix-p "… (run_command)" header))
+        (should (<= (string-width header) 100))
+        (should (string-match-p "\\$ cd /home/pandaye/aish/" (buffer-string)))
+        (should (string-match-p "import os, json, subprocess" (buffer-string))))))
+  ;; Short titles are untouched.
+  (should (equal (emash-transcript-single-line-title "Read a.txt") "Read a.txt")))
+
 (provide 'emash-core-test)
 ;;; emash-core-test.el ends here
