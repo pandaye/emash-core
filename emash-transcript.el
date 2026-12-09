@@ -631,6 +631,7 @@ window keeps the continuation under the command text instead of under `$ '."
                       (if (zerop idx)
                           2
                         (max 0 (- (emash-transcript--leading-indent body) 2)))))))
+
 (defun emash-transcript--read-file-tool-p (kind raw-in)
   "Return non-nil when KIND and RAW-IN describe a file read, not a web fetch."
   (and (equal kind "read")
