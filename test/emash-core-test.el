@@ -183,6 +183,17 @@
       (should (string-match-p "OUT" body))
       (should (string-match-p "page contents" body)))))
 
+(ert-deftest emash-core-test-skill-tool-body-omits-output ()
+  "Verify skill cards keep their input but omit loaded skill instructions."
+  (let ((raw-in (make-hash-table :test 'equal)))
+    (puthash "skill" "using-superpowers" raw-in)
+    (let ((body (emash-transcript-format-tool-body
+                 :kind "other" :raw-in raw-in :out-text "skill instructions")))
+      (should (string-match-p "IN" body))
+      (should (string-match-p "using-superpowers" body))
+      (should-not (string-match-p "OUT" body))
+      (should-not (string-match-p "skill instructions" body)))))
+
 (ert-deftest emash-core-test-composer-history-capf-safety-and-queue ()
   "Verify composer history, `@` file & `/` CAPFs, safety rules, and queue."
   (let* ((tmp-dir (file-name-as-directory (make-temp-file "emash-core-" t)))

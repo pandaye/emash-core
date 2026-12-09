@@ -639,13 +639,20 @@ window keeps the continuation under the command text instead of under `$ '."
                  (or (emash-hash-get raw-in "url")
                      (emash-hash-get raw-in "URL"))))))
 
+(defun emash-transcript--skill-tool-p (kind raw-in)
+  "Return non-nil when KIND or RAW-IN identifies a skill invocation."
+  (or (equal kind "skill")
+      (and (hash-table-p raw-in)
+           (emash-hash-get raw-in "skill"))))
+
 (cl-defun emash-transcript-format-tool-body
     (&key kind cmd raw-in out-text diff-body exit-code signal pending-note
           footer-error)
   "Build indented body string for a tool card using normalized attributes."
   (let* ((lines nil)
-         (read-file-p (emash-transcript--read-file-tool-p kind raw-in))
-         (trimmed-out (and (not read-file-p)
+         (hide-output-p (or (emash-transcript--read-file-tool-p kind raw-in)
+                            (emash-transcript--skill-tool-p kind raw-in)))
+         (trimmed-out (and (not hide-output-p)
                           (stringp out-text)
                           (not (string-empty-p (string-trim out-text)))
                           (emash-transcript-truncate-output out-text))))
