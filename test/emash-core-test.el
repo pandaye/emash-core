@@ -447,5 +447,47 @@
     (emash-transcript--render-thought)
     (should (= (point) (car (emash-ui-find-fragment "tool-c1"))))))
 
+(ert-deftest emash-core-test-refresh-leaves-point-before-fragment ()
+  "Verify re-rendering a fragment never drags a point that sits before it."
+  (with-temp-buffer
+    (emash-mode)
+    (emash-transcript-user-message "读上面这段时的光标不该动")
+    (emash-transcript-thought-chunk "最新思考块")
+    (emash-transcript-flush-thought)
+    ;; Point sits in the user message above the streaming thinking block.
+    (goto-char (+ (point-min) 4))
+    (let ((pt (point)))
+      (setq emash-transcript--thought-id "thought-1"
+            emash-transcript--thought-pending (list "追加思考"))
+      (emash-transcript--render-thought)
+      (should (= (point) pt)))
+    ;; Updating a tool card below the point must not move it either.
+    (goto-char (+ (point-min) 4))
+    (let ((pt (point)))
+      (emash-transcript-upsert-tool-card "c1" :title "Read a" :status "in_progress"
+                                         :body "  out")
+      (emash-transcript-upsert-tool-card "c1" :title "Read a" :status "completed"
+                                         :body "  out2")
+      (should (= (point) pt)))))
+
+(ert-deftest emash-core-test-following-windows-heuristic ()
+  "Verify only windows parked at the transcript bottom follow new output."
+  (with-temp-buffer
+    (switch-to-buffer (current-buffer))
+    (emash-mode)
+    (emash-transcript-user-message "hi")
+    (emash-transcript-thought-chunk "思考内容")
+    (emash-transcript-flush-thought)
+    ;; Reading/searching higher up: not following, so nothing may scroll away.
+    (goto-char (point-min))
+    (should-not (emash-ui--following-windows))
+    (let ((isearch-mode t))
+      (goto-char (point-max))
+      (should-not (emash-ui--following-windows)))
+    ;; Parked in the composer: following.
+    (goto-char (point-max))
+    (should (equal (emash-ui--following-windows)
+                   (get-buffer-window-list (current-buffer) nil t)))))
+
 (provide 'emash-core-test)
 ;;; emash-core-test.el ends here

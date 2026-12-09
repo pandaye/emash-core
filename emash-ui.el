@@ -171,13 +171,16 @@
 ;;; Viewport following (never yank a user reading older history)
 
 (defun emash-ui--following-windows ()
-  "Return live windows showing the current buffer that are following bottom."
+  "Return live windows showing the current buffer that are following bottom.
+A window only follows when its point is at or after the transcript insert point;
+merely having the buffer end on screen (e.g. reading or searching higher up in a
+short transcript) must not scroll the view.  Ongoing searches are never touched."
   (let ((wins nil)
         (limit (emash-ui-insert-point)))
-    (dolist (win (get-buffer-window-list (current-buffer) nil t))
-      (when (or (>= (window-point win) limit)
-                (>= (window-end win t) (point-max)))
-        (push win wins)))
+    (unless (bound-and-true-p isearch-mode)
+      (dolist (win (get-buffer-window-list (current-buffer) nil t))
+        (when (>= (window-point win) limit)
+          (push win wins))))
     wins))
 
 (defun emash-ui--recenter-following (windows)
@@ -532,7 +535,9 @@ while streaming cannot yank the cursor to the block start (or the block above)."
     (goto-char start)
     (delete-region start end)
     (insert text)
-    (goto-char (min (max new-pt start) (point-max)))))
+    ;; Lower bound is `point-min', not START: a point *before* the fragment
+    ;; must stay where the user put it.
+    (goto-char (min (max new-pt (point-min)) (point-max)))))
 
 (defun emash-ui--replace-fragment (block-id state)
   "Re-render fragment BLOCK-ID in place from STATE."
