@@ -251,11 +251,15 @@
     (emash-mode)
     (emash-transcript-thought-chunk "first thought")
     (should (emash-core-test--fragment-expanded-p "thought-1"))
+    ;; The header carries no truncated preview: the body is shown instead.
+    (should (string-match-p "^▾ ✶ Think\n" (buffer-string)))
     ;; A newer card folds the thinking block and expands itself.
     (emash-transcript-upsert-tool-card "c1" :title "Read a" :status "in_progress"
                                        :body "  body one")
     (should (emash-core-test--fragment-expanded-p "tool-c1"))
     (should-not (emash-core-test--fragment-expanded-p "thought-1"))
+    (should (string-match-p "^▸ ✶ Think\n" (buffer-string)))
+    (should-not (string-match-p "first thought" (buffer-string)))
     (should (string-match-p "body one" (buffer-string)))
     ;; Streaming the same card again keeps its expanded state.
     (emash-transcript-upsert-tool-card "c1" :title "Read a" :status "completed"

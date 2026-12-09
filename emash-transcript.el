@@ -261,14 +261,6 @@ toggle on it is preserved until the next block starts streaming."
 
 ;;; Thinking blocks
 
-(defun emash-transcript--thought-preview (text)
-  "Return a single-line truncated preview of thinking TEXT."
-  (let* ((flat (replace-regexp-in-string "[ \t\n\r]+" " " (string-trim text)))
-         (max-len 64))
-    (if (> (length flat) max-len)
-        (concat (substring flat 0 (- max-len 1)) "…")
-      flat)))
-
 (defun emash-transcript-thought-chunk (text)
   "Append thinking delta TEXT to the active thinking fragment."
   (when (and (stringp text) (not (string-empty-p text)))
@@ -283,20 +275,15 @@ toggle on it is preserved until the next block starts streaming."
             emash-transcript--thought-text ""))
     (setq emash-transcript--thought-text
           (concat emash-transcript--thought-text text))
-    (let* ((preview (emash-transcript--thought-preview
-                     emash-transcript--thought-text))
-           (header (concat (propertize "✶" 'face 'emash-thinking-face)
-                           " "
-                           (propertize "Think" 'face 'emash-tool-title-face)
-                           (unless (string-empty-p preview)
-                             (propertize (concat "  " preview)
-                                         'face 'emash-meta-face))))
-           (body (propertize (concat "  "
-                                     (replace-regexp-in-string
-                                      "\n" "\n  "
-                                      (emash-transcript-truncate-output
-                                       (string-trim emash-transcript--thought-text))))
-                             'face 'emash-meta-face)))
+    (let ((header (concat (propertize "✶" 'face 'emash-thinking-face)
+                          " "
+                          (propertize "Think" 'face 'emash-tool-title-face)))
+          (body (propertize (concat "  "
+                                    (replace-regexp-in-string
+                                     "\n" "\n  "
+                                     (emash-transcript-truncate-output
+                                      (string-trim emash-transcript--thought-text))))
+                            'face 'emash-meta-face)))
       (emash-transcript--focus-fragment emash-transcript--thought-id)
       (emash-ui-upsert-fragment
        emash-transcript--thought-id
