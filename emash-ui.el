@@ -223,14 +223,19 @@ When OTHER-WINDOW is non-nil, open in another window."
           (forward-line (1- line)))))))
 
 (defun emash-ui-open-link (url &optional other-window)
-  "Open URL: `file://' opens in Emacs with `M-,' return; others browse."
+  "Open local URL in Emacs with `M-,' return, or browse a remote URL."
   (cond
-   ((string-prefix-p "file://" url)
-    (let* ((raw (substring url (length "file://")))
-           (parts (split-string raw "#L"))
-           (path (url-unhex-string (car parts)))
-           (line (and (cadr parts) (string-to-number (cadr parts)))))
-      (emash-ui-open-file path (and line (> line 0) line) other-window)))
+   ((or (string-prefix-p "file://" url)
+        (not (string-match-p "\\`[[:alpha:]][[:alnum:]+.-]*://" url)))
+    (let* ((raw (if (string-prefix-p "file://" url)
+                    (url-unhex-string (substring url (length "file://")))
+                  url))
+           (path raw)
+           (line nil))
+      (when (string-match "\\`\\(.+?\\)\\(?:#L\\|:\\)\\([0-9]+\\)\\(?::[0-9]+\\|-[0-9L]+\\)?\\'" raw)
+        (setq path (match-string 1 raw)
+              line (string-to-number (match-string 2 raw))))
+      (emash-ui-open-file path line other-window)))
    (t
     (browse-url url))))
 

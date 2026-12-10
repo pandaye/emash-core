@@ -759,8 +759,10 @@ the header truncates it while rendering so the width follows the window."
                 (setq emash-transcript--stream-start (copy-marker (point))))
               (insert (propertize chunk
                                   'read-only t
+                                  'line-prefix " "
+                                  'wrap-prefix " "
                                   'front-sticky '(read-only)
-                                  'rear-nonsticky '(read-only)))))
+                                  'rear-nonsticky '(read-only line-prefix wrap-prefix)))))
           (setq emash-transcript--last-block-kind 'assistant))))))
 
 (defun emash-transcript-assistant-chunk (text)
@@ -797,8 +799,16 @@ the header truncates it while rendering so the width follows the window."
           (goto-char end)
           (unless (eq (char-before) ?\n)
             (insert (propertize "\n" 'read-only t 'rear-nonsticky '(read-only))))
+          (remove-text-properties start (point) '(wrap-prefix nil))
           (emash-markdown-render-region
-           start (point) (get-buffer-window (current-buffer) t))))
+           start (point) (get-buffer-window (current-buffer) t))
+          (goto-char start)
+          (while (< (point) (emash-ui-insert-point))
+            (let ((end (min (1+ (line-end-position)) (emash-ui-insert-point))))
+              (put-text-property (point) end 'line-prefix " ")
+              (put-text-property (point) end 'wrap-prefix
+                                 (concat " " (or (get-text-property (point) 'wrap-prefix) "")))
+              (goto-char end)))))
       (set-marker emash-transcript--stream-start nil)
       (setq emash-transcript--stream-start nil))))
 
@@ -850,8 +860,10 @@ NORMAL-STOPS is a list of stop reason strings that should not paint a badge."
                                           (propertize " · " 'face 'emash-meta-face))
                              "\n\n")
                      'read-only t
+                     'line-prefix " "
+                     'wrap-prefix " "
                      'front-sticky '(read-only)
-                     'rear-nonsticky '(read-only keymap mouse-face)))))))
+                     'rear-nonsticky '(read-only keymap mouse-face line-prefix wrap-prefix)))))))
     (force-mode-line-update)))
 
 (defun emash-transcript-error (text)

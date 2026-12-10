@@ -16,6 +16,25 @@
 
 (require 'emash-core)
 
+(ert-deftest emash-core-test-assistant-visual-indent ()
+  (with-temp-buffer
+    (emash-mode)
+    (emash-transcript-assistant-chunk "Hello\n\n- item\n")
+    (goto-char (point-min))
+    (should (equal (get-text-property (point) 'line-prefix) " "))
+    (emash-transcript-finish-turn)
+    (goto-char (point-min))
+    (should (equal (get-text-property (point) 'line-prefix) " "))
+    (should (equal (get-text-property (point) 'wrap-prefix) " "))
+    (should (looking-at "Hello"))
+    (forward-line 1)
+    (should (equal (get-text-property (point) 'line-prefix) " "))
+    (forward-line 1)
+    (should (equal (get-text-property (point) 'line-prefix) " "))
+    (should (equal (get-text-property (point) 'wrap-prefix) "   "))
+    (search-forward "Copy")
+    (should (equal (get-text-property (match-beginning 0) 'line-prefix) " "))))
+
 (defun emash-core-test--visual-width (str)
   "Return terminal visual width of STR treating box-drawing glyphs as 1 column."
   (let ((w 0))
@@ -258,6 +277,31 @@
       (should (string-match-p "Recents" txt))
       (should (string-match-p "First" txt))
       (should (string-match-p "/tmp/p1" txt)))))
+
+(ert-deftest emash-core-test-markdown-local-link-opens-line ()
+  "Open Codex-style Markdown targets as local files."
+  (let* ((dir (make-temp-file "emash-links-" t))
+         (file (expand-file-name "example.el" dir))
+         (default-directory (file-name-as-directory dir)))
+    (unwind-protect
+        (progn
+          (with-temp-file file (insert "one\ntwo\nthree\n"))
+          (dolist (target (list (concat file ":2")
+                                "example.el:2"
+                                (concat "file://" file "#L2")))
+            (with-temp-buffer
+              (emash-mode)
+              (emash-transcript-assistant-chunk (format "[source](%s)" target))
+              (emash-transcript-finish-turn)
+              (goto-char (point-min))
+              (search-forward "source")
+              (backward-char 2)
+              (save-window-excursion
+                (emash-ui--hyperbole-act (emash-ui--hyperbole-at-point))
+                (should (equal (buffer-file-name) file))
+                (should (= (line-number-at-pos) 2))))))
+      (when-let* ((buffer (get-file-buffer file))) (kill-buffer buffer))
+      (delete-directory dir t))))
 
 (ert-deftest emash-core-test-adjacent-folded-fragments-isolate-mouse-face ()
   "Verify consecutive folded fragment headers do not share a contiguous `mouse-face'."
