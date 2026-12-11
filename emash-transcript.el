@@ -72,6 +72,9 @@ Press `C-u C-c C-r' in a chat buffer to temporarily load the full history."
 
 ;;; Buffer-local transcript state
 
+(defconst emash-transcript--reply-prefix "  "
+  "Display prefix for assistant replies and their footer.")
+
 (defvar-local emash-transcript--busy nil
   "Non-nil while a prompt turn is running.")
 
@@ -759,8 +762,8 @@ the header truncates it while rendering so the width follows the window."
                 (setq emash-transcript--stream-start (copy-marker (point))))
               (insert (propertize chunk
                                   'read-only t
-                                  'line-prefix " "
-                                  'wrap-prefix " "
+                                  'line-prefix emash-transcript--reply-prefix
+                                  'wrap-prefix emash-transcript--reply-prefix
                                   'front-sticky '(read-only)
                                   'rear-nonsticky '(read-only line-prefix wrap-prefix)))))
           (setq emash-transcript--last-block-kind 'assistant))))))
@@ -805,9 +808,10 @@ the header truncates it while rendering so the width follows the window."
           (goto-char start)
           (while (< (point) (emash-ui-insert-point))
             (let ((end (min (1+ (line-end-position)) (emash-ui-insert-point))))
-              (put-text-property (point) end 'line-prefix " ")
+              (put-text-property (point) end 'line-prefix emash-transcript--reply-prefix)
               (put-text-property (point) end 'wrap-prefix
-                                 (concat " " (or (get-text-property (point) 'wrap-prefix) "")))
+                                 (concat emash-transcript--reply-prefix
+                                         (or (get-text-property (point) 'wrap-prefix) "")))
               (goto-char end)))))
       (set-marker emash-transcript--stream-start nil)
       (setq emash-transcript--stream-start nil))))
@@ -860,8 +864,8 @@ NORMAL-STOPS is a list of stop reason strings that should not paint a badge."
                                           (propertize " · " 'face 'emash-meta-face))
                              "\n\n")
                      'read-only t
-                     'line-prefix " "
-                     'wrap-prefix " "
+                     'line-prefix emash-transcript--reply-prefix
+                     'wrap-prefix emash-transcript--reply-prefix
                      'front-sticky '(read-only)
                      'rear-nonsticky '(read-only keymap mouse-face line-prefix wrap-prefix)))))))
     (force-mode-line-update)))
