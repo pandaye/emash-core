@@ -20,30 +20,28 @@
 (require 'project)
 (require 'subr-x)
 (require 'xref)
+(require 'diff-mode)
 
 (defgroup emash nil
   "Unified TUI-friendly Emacs client framework for AI harnesses."
   :group 'tools
   :prefix "emash-")
 
-;;; Faces (light/dark, terminal-safe)
+;;; Theme-aware faces
 
 (defface emash-prompt-face
-  '((((background light)) :foreground "#0f766e" :weight bold)
-    (((background dark))  :foreground "#2dd4bf" :weight bold))
+  '((t :inherit minibuffer-prompt :weight bold))
   "Face for the editable `❯ ' composer prompt."
   :group 'emash)
 
-(defface emash-user-rail-face
-  '((((background light)) :foreground "#1967d2" :background "#e6eef2" :weight bold)
-    (t                    :foreground "#669df6" :background "#3c3836" :weight bold))
-  "Face for the user message heavy left rail (`┃ ')."
+(defface emash-user-body-face
+  '((t :inherit org-block :extend t))
+  "Subtle full-width background for user messages."
   :group 'emash)
 
-(defface emash-user-body-face
-  '((((background light)) :foreground "#1a73e8" :background "#e6eef2" :extend t)
-    (t                    :foreground "#8ab4f8" :background "#3c3836" :extend t))
-  "Face for user message blocks (accent blue text, full-width background)."
+(defface emash-user-rail-face
+  '((t :inherit (font-lock-builtin-face emash-user-body-face) :weight bold :extend nil))
+  "Accent for the rail on historical user messages."
   :group 'emash)
 
 (defface emash-meta-face
@@ -52,38 +50,32 @@
   :group 'emash)
 
 (defface emash-thinking-face
-  '((((background light)) :foreground "#b45309")
-    (((background dark))  :foreground "#f59e0b"))
+  '((t :inherit font-lock-builtin-face))
   "Face for thinking disclosure indicator."
   :group 'emash)
 
 (defface emash-tool-running-face
-  '((((background light)) :foreground "#7c3aed" :weight bold)
-    (((background dark))  :foreground "#a78bfa" :weight bold))
+  '((t :inherit font-lock-constant-face :weight bold))
   "Face for running tool indicator."
   :group 'emash)
 
 (defface emash-tool-pending-face
-  '((((background light)) :foreground "#b45309" :weight bold)
-    (((background dark))  :foreground "#fbbf24" :weight bold))
+  '((t :inherit warning))
   "Face for permission/question-pending indicator."
   :group 'emash)
 
 (defface emash-tool-success-face
-  '((((background light)) :foreground "#15803d")
-    (((background dark))  :foreground "#4ade80"))
+  '((t :inherit success))
   "Face for completed tool indicator."
   :group 'emash)
 
 (defface emash-tool-error-face
-  '((((background light)) :foreground "#b91c1c" :weight bold)
-    (((background dark))  :foreground "#f87171" :weight bold))
+  '((t :inherit error))
   "Face for failed/cancelled tool indicator."
   :group 'emash)
 
 (defface emash-tool-title-face
-  '((((background light)) :foreground "#57534e")
-    (t                    :foreground "#a89984"))
+  '((t :inherit shadow))
   "Muted face for tool and thinking headers so process rows recede behind prose."
   :group 'emash)
 
@@ -93,8 +85,7 @@
   :group 'emash)
 
 (defface emash-tool-prompt-face
-  '((((background light)) :foreground "#7c3aed")
-    (((background dark))  :foreground "#a78bfa"))
+  '((t :inherit minibuffer-prompt))
   "Face for the `$ ' command prompt inside shell/execute tool cards."
   :group 'emash)
 
@@ -119,14 +110,12 @@
   :group 'emash)
 
 (defface emash-diff-add-face
-  '((((background light)) :foreground "#15803d")
-    (t                    :foreground "#b8bb26"))
+  '((t :inherit diff-added))
   "Face for added (`+ ') lines inside diff tool cards."
   :group 'emash)
 
 (defface emash-diff-del-face
-  '((((background light)) :foreground "#b91c1c")
-    (t                    :foreground "#fb4934"))
+  '((t :inherit diff-removed))
   "Face for removed (`- ') lines inside diff tool cards."
   :group 'emash)
 
@@ -159,7 +148,7 @@
   (let ((m (gethash block-id emash-ui--fragment-index)))
     (if (markerp m)
         (set-marker m pos (current-buffer))
-      (puthash block-id (copy-marker pos nil) emash-ui--fragment-index))))
+      (puthash block-id (copy-marker pos t) emash-ui--fragment-index))))
 
 (defun emash-ui-insert-point ()
   "Return the buffer position where new transcript content should be inserted."
@@ -193,15 +182,29 @@ short transcript) must not scroll the view.  Ongoing searches are never touched.
             (goto-char (point-max))
             (recenter -1)))))))
 
+(defun emash-ui--adjust-draft-undo (old-end)
+  "Shift absolute draft undo positions after transcript changes at OLD-END."
+  (let ((shift (- old-end (emash-ui-insert-point))))
+    (when (and (/= shift 0) (consp buffer-undo-list))
+      (if (fboundp 'undo-adjust-elt)
+          (let ((deltas (list (cons (point-min) shift))))
+            ;; Preserve list identity for pending undo and redo chains.
+            (cl-loop for tail on buffer-undo-list
+                     do (setcar tail (undo-adjust-elt (car tail) deltas))))
+        (setq buffer-undo-list nil)))))
+
 (defmacro emash-ui-with-transcript-write (&rest body)
   "Execute BODY writing to the read-only transcript without polluting undo.
 Preserves viewport position for windows scrolled up reading history and keeps
 the chat buffer unmodified."
   (declare (indent 0) (debug t))
-  `(let ((inhibit-read-only t)
-         (buffer-undo-list t)
+  `(let ((emash-ui--old-end (emash-ui-insert-point))
          (emash-ui--follow (emash-ui--following-windows)))
-     (prog1 (progn ,@body)
+     (unwind-protect
+         (let ((inhibit-read-only t)
+               (buffer-undo-list t))
+           ,@body)
+       (emash-ui--adjust-draft-undo emash-ui--old-end)
        (set-buffer-modified-p nil)
        (emash-ui--recenter-following emash-ui--follow))))
 
@@ -333,28 +336,22 @@ and `#L<line>' suffixes."
 
 (defun emash-ui-find-fragment (block-id)
   "Return (START . END) of fragment BLOCK-ID in the current buffer, or nil."
-  (let* ((cached (and (hash-table-p emash-ui--fragment-index)
-                      (gethash block-id emash-ui--fragment-index)))
-         (cpos (and (markerp cached)
-                    (eq (marker-buffer cached) (current-buffer))
-                    (marker-position cached))))
-    (if (and cpos
-             (< cpos (point-max))
-             (equal (get-text-property cpos 'emash-block-id) block-id))
-        (cons cpos (or (next-single-property-change cpos 'emash-block-id)
-                       (point-max)))
-      (let ((pos (point-min))
-            (found nil))
-        (while (and (< pos (point-max)) (null found))
-          (let ((val (get-text-property pos 'emash-block-id))
-                (next (or (next-single-property-change pos 'emash-block-id)
-                          (point-max))))
-            (if (equal val block-id)
-                (setq found (cons pos next))
-              (setq pos next))))
-        (when found
-          (emash-ui--index-put block-id (car found)))
-        found))))
+  (when-let* ((index emash-ui--fragment-index)
+              (marker (gethash block-id index)))
+    (let ((pos (and (eq (marker-buffer marker) (current-buffer))
+                    (marker-position marker))))
+      ;; Only a stale marker needs a scan.  New IDs have no marker at all.
+      (unless (and pos (<= (point-min) pos) (< pos (point-max))
+                   (equal (get-text-property pos 'emash-block-id) block-id))
+        (setq pos (point-min))
+        (while (and pos (< pos (point-max))
+                    (not (equal (get-text-property pos 'emash-block-id) block-id)))
+          (setq pos (next-single-property-change pos 'emash-block-id)))
+        (when (and pos (< pos (point-max)))
+          (emash-ui--index-put block-id pos)))
+      (when (and pos (< pos (point-max)))
+        (cons pos (or (next-single-property-change pos 'emash-block-id)
+                      (point-max)))))))
 
 (defun emash-ui--mirror-font-lock-face (str)
   "Mirror `face' properties onto `font-lock-face' across STR."
@@ -492,23 +489,26 @@ Leaves room for the fold chevron, the status icon and a small margin."
     full))
 
 (cl-defun emash-ui-upsert-fragment
-    (block-id &key header suffix body (folded t) location)
+    (block-id &key header suffix body (folded t) auto-fold location)
   "Insert or atomically update collapsible fragment BLOCK-ID.
 HEADER is stored untruncated so a window resize can reshape it; SUFFIX
 (subtitle, status note) always survives truncation.  Preserves the user's
-manual fold toggle when updating an existing block."
+manual fold toggle when updating an existing block.  The first non-nil
+AUTO-FOLD request folds the block once, even during streaming."
   (let* ((bounds (emash-ui-find-fragment block-id))
          (existing (and bounds
                         (get-text-property (car bounds)
                                            'emash-fragment-state)))
-         (effective-folded (if existing
-                               (plist-get existing :folded)
-                             folded))
+         (auto-folded (plist-get existing :auto-folded))
+         (effective-folded (cond ((and auto-fold (not auto-folded)) t)
+                                 (existing (plist-get existing :folded))
+                                 (t folded)))
          (state (list :id block-id
                       :header header
                       :suffix suffix
                       :body body
                       :folded effective-folded
+                      :auto-folded (or auto-folded auto-fold)
                       :location location))
          (rendered (emash-ui--render-fragment-text state)))
     (emash-ui-with-transcript-write
@@ -543,7 +543,7 @@ while streaming cannot yank the cursor to the block start (or the block above)."
          (moved (lambda (pos)
                   (cond
                    ((< pos start) pos)
-                   ((<= pos end) (+ start (min (- pos start) new-len)))
+                   ((< pos end) (+ start (min (- pos start) new-len)))
                    (t (+ pos (- new-len old-len))))))
          (new-pt (funcall moved pt)))
     (goto-char start)

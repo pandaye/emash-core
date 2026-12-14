@@ -28,6 +28,12 @@
 
 ;;; Customization
 
+(defcustom emash-process-auto-fold-lines 20
+  "Fold a thinking or tool body once it exceeds this many logical lines.
+Ignore the header and visual wrapping.  Set to nil to disable this limit."
+  :type '(choice natnum (const :tag "Unlimited" nil))
+  :group 'emash)
+
 (defcustom emash-max-tool-output-chars 16000
   "Maximum characters kept in a single tool/thinking card body (nil disables).
 When exceeded, head and tail are preserved with a truncation marker."
@@ -93,6 +99,15 @@ Press `C-u C-c C-r' in a chat buffer to temporarily load the full history."
 (defvar-local emash-transcript--stream-timer nil
   "Active coalesce timer for assistant text chunks.")
 
+(defvar-local emash-transcript--preview-timer nil
+  "One-shot Markdown preview after a pause in assistant output.")
+
+(defvar-local emash-transcript--block-offset 0
+  "Start of the open prose block in the turn's raw Markdown.")
+
+(defvar-local emash-transcript--previewed nil
+  "Non-nil if the open block is already rendered through the latest flush.")
+
 (defvar-local emash-transcript--thought-id nil
   "Block ID of the active thinking fragment in the current turn.")
 
@@ -156,12 +171,14 @@ Older fragments are collapsed automatically once a newer one starts.")
   "Reset all buffer-local transcript state for a fresh or reloaded buffer."
   (when (timerp emash-transcript--stream-timer)
     (cancel-timer emash-transcript--stream-timer))
+  (emash-transcript--cancel-preview)
   (when (timerp emash-transcript--thought-timer)
     (cancel-timer emash-transcript--thought-timer))
   (emash-ui-reset-index)
   (setq emash-transcript--busy nil
         emash-transcript--replaying nil
         emash-transcript--stream-start nil
+        emash-transcript--previewed nil
         emash-transcript--stream-raw ""
         emash-transcript--stream-pending ""
         emash-transcript--stream-timer nil
@@ -242,15 +259,13 @@ Older fragments are collapsed automatically once a newer one starts.")
 ;;; User messages (`┃ ' left rail, never copied with text)
 
 (defun emash-transcript-user-message (text)
-  "Insert user-authored TEXT with a terminal-safe `┃ ' left rail."
+  "Show TEXT with a uniform rail on all lines."
   (emash-transcript-flush-thought)
   (emash-transcript-flush-stream t)
   (setq emash-transcript--thought-id nil
         emash-transcript--thought-text "")
   (let* ((trimmed (string-trim text))
-         (rail (propertize "┃ "
-                           'face 'emash-user-rail-face
-                           'font-lock-face 'emash-user-rail-face))
+         (rail (propertize "┃ " 'face 'emash-user-rail-face))
          (body (propertize (concat trimmed "\n")
                            'face 'emash-user-body-face
                            'font-lock-face 'emash-user-body-face
@@ -272,6 +287,17 @@ Older fragments are collapsed automatically once a newer one starts.")
     (setq emash-transcript--last-block-kind 'user)))
 
 ;;; Active fragment auto-focus
+
+(defun emash-transcript--long-process-p (body)
+  "Return non-nil if BODY exceeds the process line limit."
+  (when (and emash-process-auto-fold-lines (stringp body))
+    (let ((start 0) (remaining emash-process-auto-fold-lines))
+      (while (and (> remaining 0) (< start (length body)))
+        (setq start (if-let* ((end (string-search "\n" body start)))
+                        (1+ end)
+                      (length body))
+              remaining (1- remaining)))
+      (< start (length body)))))
 
 (defun emash-transcript--focus-fragment (block-id)
   "Mark fragment BLOCK-ID as the newest active block and collapse the previous one.
@@ -322,7 +348,8 @@ toggle on it is preserved until the next block starts streaming."
       (when current
         (emash-transcript--focus-fragment id))
       (emash-ui-upsert-fragment
-       id :header (emash-transcript--thought-header) :body body :folded nil)
+       id :header (emash-transcript--thought-header) :body body :folded nil
+       :auto-fold (emash-transcript--long-process-p body))
       (when current
         (setq emash-transcript--last-block-kind 'process)))))
 
@@ -734,10 +761,26 @@ the header truncates it while rendering so the width follows the window."
      :suffix suffix
      :body body
      :folded nil
+     :auto-fold (emash-transcript--long-process-p body)
      :location location)
     (setq emash-transcript--last-block-kind 'process)))
 
 ;;; Assistant streaming text (50ms coalesced)
+
+(defun emash-transcript--cancel-preview ()
+  "Cancel any pending Markdown preview in this chat."
+  (when (timerp emash-transcript--preview-timer)
+    (cancel-timer emash-transcript--preview-timer)
+    (setq emash-transcript--preview-timer nil)))
+
+(defun emash-transcript--preview-stream (buf)
+  "Render BUF's open block without ending the stream or adding a footer."
+  (when (buffer-live-p buf)
+    (with-current-buffer buf
+      (setq emash-transcript--preview-timer nil)
+      (when (and emash-transcript--stream-start
+                 (string-empty-p emash-transcript--stream-pending))
+        (emash-transcript--render-stream)))))
 
 (defun emash-transcript--flush-pending-buffer (buf)
   "Flush pending assistant chunks into live buffer BUF."
@@ -745,17 +788,23 @@ the header truncates it while rendering so the width follows the window."
     (with-current-buffer buf
       (setq emash-transcript--stream-timer nil)
       (unless (string-empty-p emash-transcript--stream-pending)
-        (let ((chunk emash-transcript--stream-pending))
+        (let ((chunk emash-transcript--stream-pending)
+              (raw emash-transcript--stream-raw))
           (setq emash-transcript--stream-pending ""
                 emash-transcript--stream-raw
-                (concat emash-transcript--stream-raw chunk))
+                (concat raw chunk))
           (when (and (null emash-transcript--stream-start)
                      (eq emash-transcript--last-block-kind 'process))
             (emash-transcript-ensure-blank-line))
           (emash-ui-with-transcript-write
             (save-excursion
               (goto-char (emash-ui-insert-point))
+              (when (and emash-transcript--previewed (not (string-suffix-p "\n" raw)))
+                ;; The renderer supplied a newline before the composer.
+                (delete-char -1))
+              (setq emash-transcript--previewed nil)
               (unless emash-transcript--stream-start
+                (setq emash-transcript--block-offset (length raw))
                 (unless (or (bobp) (eq (char-before) ?\n))
                   (insert (propertize "\n" 'read-only t
                                       'rear-nonsticky '(read-only))))
@@ -766,7 +815,11 @@ the header truncates it while rendering so the width follows the window."
                                   'wrap-prefix emash-transcript--reply-prefix
                                   'front-sticky '(read-only)
                                   'rear-nonsticky '(read-only line-prefix wrap-prefix)))))
-          (setq emash-transcript--last-block-kind 'assistant))))))
+          (setq emash-transcript--last-block-kind 'assistant)
+          (unless emash-transcript--replaying
+            (emash-transcript--cancel-preview)
+            (setq emash-transcript--preview-timer
+                  (run-at-time 0.5 nil #'emash-transcript--preview-stream buf))))))))
 
 (defun emash-transcript-assistant-chunk (text)
   "Queue assistant text delta TEXT for coalesced insertion."
@@ -786,48 +839,63 @@ the header truncates it while rendering so the width follows the window."
                            #'emash-transcript--flush-pending-buffer
                            (current-buffer)))))))
 
+(defun emash-transcript--render-stream ()
+  "Render the open block from source so partial Markdown can be completed."
+  (unless emash-transcript--previewed
+    (let* ((raw (substring emash-transcript--stream-raw emash-transcript--block-offset))
+           (window (get-buffer-window (current-buffer) t))
+           (text
+            (with-temp-buffer
+              (insert raw)
+              (unless (eq (char-before) ?\n) (insert "\n"))
+              (emash-markdown-render-region (point-min) (point-max) window)
+              (let ((inhibit-read-only t))
+                (put-text-property (point-min) (point-max) 'line-prefix
+                                   emash-transcript--reply-prefix)
+                (goto-char (point-min))
+                (while (not (eobp))
+                  (let ((start (point))
+                        (prefix (get-text-property (point) 'wrap-prefix)))
+                    (forward-line 1)
+                    (put-text-property start (point) 'wrap-prefix
+                                       (concat emash-transcript--reply-prefix prefix)))))
+              (buffer-string))))
+      (emash-ui-with-transcript-write
+        (emash-ui--replace-region (marker-position emash-transcript--stream-start)
+                                  (emash-ui-insert-point) text))
+      (setq emash-transcript--previewed t))))
+
 (defun emash-transcript-flush-stream (&optional format-markdown)
   "Flush pending assistant text; optionally render Markdown and close block."
   (when (timerp emash-transcript--stream-timer)
     (cancel-timer emash-transcript--stream-timer)
     (setq emash-transcript--stream-timer nil))
   (emash-transcript--flush-pending-buffer (current-buffer))
-  (when (and format-markdown
-             (markerp emash-transcript--stream-start)
-             (marker-buffer emash-transcript--stream-start))
-    (let ((start (marker-position emash-transcript--stream-start))
-          (end (emash-ui-insert-point)))
-      (emash-ui-with-transcript-write
-        (save-excursion
-          (goto-char end)
-          (unless (eq (char-before) ?\n)
-            (insert (propertize "\n" 'read-only t 'rear-nonsticky '(read-only))))
-          (remove-text-properties start (point) '(wrap-prefix nil))
-          (emash-markdown-render-region
-           start (point) (get-buffer-window (current-buffer) t))
-          (goto-char start)
-          (while (< (point) (emash-ui-insert-point))
-            (let ((end (min (1+ (line-end-position)) (emash-ui-insert-point))))
-              (put-text-property (point) end 'line-prefix emash-transcript--reply-prefix)
-              (put-text-property (point) end 'wrap-prefix
-                                 (concat emash-transcript--reply-prefix
-                                         (or (get-text-property (point) 'wrap-prefix) "")))
-              (goto-char end)))))
+  (when format-markdown
+    (emash-transcript--cancel-preview)
+    (when emash-transcript--stream-start
+      (emash-transcript--render-stream)
       (set-marker emash-transcript--stream-start nil)
-      (setq emash-transcript--stream-start nil))))
+      (setq emash-transcript--stream-start nil
+            emash-transcript--previewed nil))))
 
 ;;; Reply footer & errors
+
+(defun emash-transcript--end-turn ()
+  "Settle pending output, clear turn state and return the raw reply."
+  (emash-transcript-flush-thought)
+  (emash-transcript-flush-stream t)
+  (emash-transcript--close-active-fragment)
+  (prog1 emash-transcript--stream-raw
+    (setq emash-transcript--busy nil
+          emash-transcript--stream-raw ""
+          emash-transcript--thought-id nil
+          emash-transcript--thought-text "")))
 
 (defun emash-transcript-finish-turn (&optional total-tokens out-tokens stop-reason normal-stops)
   "Finalize the active turn, render Markdown, and paint reply footer.
 NORMAL-STOPS is a list of stop reason strings that should not paint a badge."
-  (let ((raw-copy emash-transcript--stream-raw))
-    (emash-transcript-flush-thought)
-    (emash-transcript-flush-stream t)
-    (setq emash-transcript--busy nil
-          emash-transcript--stream-raw ""
-          emash-transcript--thought-id nil
-          emash-transcript--thought-text "")
+  (let ((raw-copy (emash-transcript--end-turn)))
     (let ((items nil)
           (ok-stops (or normal-stops '("end_turn" "completed"))))
       (when (and (stringp raw-copy) (not (string-empty-p (string-trim raw-copy))))
@@ -872,9 +940,7 @@ NORMAL-STOPS is a list of stop reason strings that should not paint a badge."
 
 (defun emash-transcript-error (text)
   "Render a standalone error notice TEXT in the transcript."
-  (emash-transcript-flush-thought)
-  (emash-transcript-flush-stream t)
-  (setq emash-transcript--busy nil)
+  (emash-transcript--end-turn)
   (emash-ui-with-transcript-write
     (save-excursion
       (goto-char (emash-ui-insert-point))

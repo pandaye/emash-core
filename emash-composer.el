@@ -46,19 +46,16 @@ Can be set buffer-locally per chat via `C-c C-t'."
   :group 'emash)
 
 (defcustom emash-auto-approve-safe-tools
-  '("read" "grep" "glob" "search" "edit" "write")
+  '("read" "grep" "glob" "search")
   "Tool names or ACP `kind' values auto-approved under `rules' policy."
   :type '(repeat string)
   :group 'emash)
 
 (defcustom emash-auto-approve-safe-command-prefixes
-  '("git status" "git diff" "git log" "git branch"
-    "ls" "pwd" "rg " "grep " "cat " "head " "tail " "wc " "find "
-    "make test" "pytest" "python3 -m pytest" "python3 -m unittest"
-    "bash scripts/verify.sh")
-  "Simple shell command prefixes auto-approved under `rules' policy.
-Commands containing shell chaining operators (`;', `&&', `||', `|', backticks,
-or `$(') are never auto-approved via prefix matching."
+  '("git status" "ls" "pwd" "grep" "cat" "head" "tail" "wc")
+  "Command prefixes allowed under `rules' at a whole-word boundary.
+Only simple literal arguments are accepted.  Include only commands whose
+arguments you trust, since this does not validate tool-specific options."
   :type '(repeat string)
   :group 'emash)
 
@@ -245,42 +242,53 @@ Optional keys: `:cancel-fn', `:auto-approve-fn', `:tag'.")
 
 ;;; CAPF completion (`/` backend commands & `@` workspace files)
 
+(defun emash-composer--directory-files (root limit)
+  "Collect at most LIMIT files under ROOT without following directory links."
+  (let ((dirs (list root)) files (count 0))
+    (catch 'done
+      (while dirs
+        (dolist (path (condition-case nil
+                          (directory-files (pop dirs) t directory-files-no-dot-files-regexp)
+                        (file-error nil)))
+          (if (file-directory-p path)
+              (unless (or (file-symlink-p path)
+                          (member (file-name-nondirectory path) '(".git" ".hg" ".svn")))
+                (push path dirs))
+            (push path files)
+            (when (and limit (>= (cl-incf count) limit))
+              (throw 'done nil))))))
+    (nreverse files)))
+
 (defun emash-composer--workspace-files ()
-  "Return relative file paths in the current workspace, cached briefly."
+  "Return cached workspace paths.  Abandon a slow scan on new input."
   (let* ((root (file-name-as-directory (expand-file-name default-directory)))
-         (now (float-time))
          (ttl emash-composer-files-cache-ttl)
-         (cached emash-composer--files-cache))
-    (if (and (numberp ttl) (> ttl 0)
-             cached
-             (equal (cadr cached) root)
-             (< (- now (car cached)) ttl))
-        (cddr cached)
-      (let* ((proj (ignore-errors (project-current nil root)))
-             (files (if proj
-                        (ignore-errors (project-files proj))
-                      (directory-files-recursively
-                       root ".*" nil
-                       (lambda (dir)
-                         (not (string-match-p "/\\.\\(?:git\\|hg\\|svn\\)\\'" dir))))))
-             (root-len (length root))
-             (limit emash-composer-max-files)
-             (res nil)
-             (count 0))
-        (cl-block nil
-          (dolist (f files)
-            (when (and (integerp limit) (>= count limit))
-              (cl-return))
-            (let ((rel (if (string-prefix-p root f)
-                           (substring f root-len)
-                         (file-relative-name f root))))
-              (unless (string-empty-p rel)
-                (push rel res)
-                (setq count (1+ count))))))
-        (setq res (nreverse res))
-        (when (and (numberp ttl) (> ttl 0))
-          (setq emash-composer--files-cache (cons now (cons root res))))
-        res))))
+         (cached emash-composer--files-cache)
+         (limit emash-composer-max-files))
+    (cond
+     ((and limit (<= limit 0)) nil)
+     ((and (numberp ttl) (> ttl 0) cached (equal (cadr cached) root)
+           (< (- (float-time) (car cached)) ttl))
+      (cddr cached))
+     (t
+      (let ((files
+             (while-no-input
+               (let ((proj (ignore-errors (project-current nil root))))
+                 (if proj
+                     (condition-case nil
+                         (project-files proj)
+                       (error (emash-composer--directory-files root limit)))
+                   (emash-composer--directory-files root limit))))))
+        (when (listp files)
+          (let ((res (cl-loop for path in files
+                              for n from 0
+                              while (or (null limit) (< n limit))
+                              collect (if (string-prefix-p root path)
+                                          (substring path (length root))
+                                        (file-relative-name path root)))))
+            (when (and (numberp ttl) (> ttl 0))
+              (setq emash-composer--files-cache (cl-list* (float-time) root res)))
+            res)))))))
 
 (defun emash-composer--capf-exit (_cand status)
   "Insert a trailing space after completing a `/` command or `@' file."
@@ -344,12 +352,15 @@ Optional keys: `:cancel-fn', `:auto-approve-fn', `:tag'.")
 (defun emash-composer-simple-safe-command-p (cmd)
   "Return non-nil if CMD is a single command matching a safe prefix."
   (and (stringp cmd)
+       (string-match-p "\\`[[:alnum:]_./:@,=+% \t-]+\\'" cmd)
        (let ((trimmed (string-trim cmd)))
-         (and (not (string-match-p "[;&|`\n]\\|\\$(" trimmed))
-              (cl-some (lambda (prefix)
-                         (or (string= trimmed (string-trim-right prefix))
-                             (string-prefix-p prefix trimmed)))
-                       emash-auto-approve-safe-command-prefixes)))))
+         (cl-some (lambda (prefix)
+                    (let ((name (string-trim-right prefix)))
+                      (and (not (string-empty-p name))
+                           (string-prefix-p name trimmed)
+                           (or (= (length name) (length trimmed))
+                               (memq (aref trimmed (length name)) '(?\s ?\t))))))
+                  emash-auto-approve-safe-command-prefixes))))
 
 (defun emash-composer-should-auto-approve-p (tool-or-kind cmd policy)
   "Return non-nil if TOOL-OR-KIND with CMD auto-approves under POLICY."
@@ -359,9 +370,10 @@ Optional keys: `:cancel-fn', `:auto-approve-fn', `:tag'.")
      (not (emash-composer-dangerous-command-p cmd)))
     ('rules
      (and (not (emash-composer-dangerous-command-p cmd))
-          (or (and (stringp tool-or-kind)
-                   (member tool-or-kind emash-auto-approve-safe-tools))
-              (emash-composer-simple-safe-command-p cmd))))
+          (if cmd
+              (and (member tool-or-kind '("execute" "bash" "shell"))
+                   (emash-composer-simple-safe-command-p cmd))
+            (member tool-or-kind emash-auto-approve-safe-tools))))
     (_ nil)))
 
 (defun emash-composer-pending-count (&optional buffer)
@@ -379,48 +391,44 @@ Optional keys: `:cancel-fn', `:auto-approve-fn', `:tag'.")
          ('always-queue nil)
          ('always-prompt t)
          (_ (or (null chat-buf)
-                (not (buffer-live-p chat-buf))
                 (eq (current-buffer) chat-buf))))))
 
 (defun emash-composer--prompt-item (item)
   "Run `:prompt-fn' for queued interaction ITEM while updating mode-line."
   (let ((chat-buf (plist-get item :buffer))
         (prompt-fn (plist-get item :prompt-fn)))
-    (when (buffer-live-p chat-buf)
-      (with-current-buffer chat-buf (force-mode-line-update)))
-    (when (functionp prompt-fn)
-      (let ((emash-composer--prompting t))
-        (funcall prompt-fn item)))))
+    (setq emash-composer--pending-interactions
+          (delq item emash-composer--pending-interactions))
+    (if (and chat-buf (not (buffer-live-p chat-buf)))
+        (when-let* ((cancel (plist-get item :cancel-fn)))
+          (funcall cancel item))
+      (when chat-buf
+        (with-current-buffer chat-buf (force-mode-line-update)))
+      (when (functionp prompt-fn)
+        (let ((emash-composer--prompting t))
+          (funcall prompt-fn item))))))
+
+(defun emash-composer--dispatch-pending (item)
+  "Prompt for ITEM only if still pending and its chat is active."
+  (when (memq item emash-composer--pending-interactions)
+    (let ((buf (plist-get item :buffer)))
+      (if (or (and buf (not (buffer-live-p buf)))
+              (emash-composer--can-prompt-now-p buf))
+          (emash-composer--prompt-item item)
+        (when buf
+          (with-current-buffer buf (force-mode-line-update)))
+        (when (zerop (minibuffer-depth))
+          (message "emash: interaction pending in %s [%s] — press C-c C-a"
+                   (if buf (buffer-name buf) "emash") (plist-get item :title)))))))
 
 (defun emash-composer-enqueue-or-prompt (item &optional sync-p)
-  "Prompt immediately for interaction ITEM if safe, else queue for `C-c C-a'.
-When SYNC-P is non-nil (e.g. mocked reader in tests), prompt synchronously."
-  (let ((chat-buf (plist-get item :buffer))
-        (title (plist-get item :title)))
-    (if (emash-composer--can-prompt-now-p chat-buf)
-        (if sync-p
-            (emash-composer--prompt-item item)
-          (run-at-time
-           0 nil
-           (lambda (it)
-             (if (emash-composer--can-prompt-now-p (plist-get it :buffer))
-                 (emash-composer--prompt-item it)
-               (setq emash-composer--pending-interactions
-                     (append emash-composer--pending-interactions (list it)))
-               (when (buffer-live-p (plist-get it :buffer))
-                 (with-current-buffer (plist-get it :buffer)
-                   (force-mode-line-update)))
-               (message "emash: interaction pending [%s] (C-c C-a to review)"
-                        (plist-get it :title))))
-           item))
-      (setq emash-composer--pending-interactions
-            (append emash-composer--pending-interactions (list item)))
-      (when (buffer-live-p chat-buf)
-        (with-current-buffer chat-buf (force-mode-line-update)))
-      (when (zerop (minibuffer-depth))
-        (message "emash: interaction pending in %s [%s] — press C-c C-a"
-                 (if (buffer-live-p chat-buf) (buffer-name chat-buf) "emash")
-                 title)))))
+  "Queue ITEM before scheduling a prompt so cancellation can always find it.
+When SYNC-P is non-nil, dispatch synchronously."
+  (setq emash-composer--pending-interactions
+        (append emash-composer--pending-interactions (list item)))
+  (if (or sync-p (not (emash-composer--can-prompt-now-p (plist-get item :buffer))))
+      (emash-composer--dispatch-pending item)
+    (run-at-time 0 nil #'emash-composer--dispatch-pending item)))
 
 (defun emash-composer-answer-pending (&optional buffer)
   "Answer the next pending interaction (preferring BUFFER if given)."
@@ -431,8 +439,6 @@ When SYNC-P is non-nil (e.g. mocked reader in tests), prompt synchronously."
                   (car emash-composer--pending-interactions))))
     (unless item
       (user-error "No pending approval or question requests"))
-    (setq emash-composer--pending-interactions
-          (delq item emash-composer--pending-interactions))
     (emash-composer--prompt-item item)))
 
 (defun emash-composer-cancel-pending-for-buffer (buffer)

@@ -16,6 +16,126 @@
 
 (require 'emash-core)
 
+(ert-deftest emash-core-test-paused-stream-resumes-markdown ()
+  (with-temp-buffer
+    (emash-mode)
+    (emash-composer-replace "draft")
+    (emash-transcript-assistant-chunk "Earlier.")
+    (emash-transcript-flush-stream t)
+    (emash-transcript-assistant-chunk "## **Progress**\n\nWaiting for **task")
+    (sleep-for 0.65)
+    (should (string-match-p "Earlier[.]\nProgress\n\nWaiting for \\*\\*task" (buffer-string)))
+    (should emash-transcript--stream-start)
+    (should-not (string-match-p "Copy" (buffer-string)))
+    (emash-transcript-assistant-chunk "** and ")
+    (emash-transcript-assistant-chunk "`results`.")
+    (emash-transcript-finish-turn)
+    (should (string-match-p "Progress\n\nWaiting for task and results[.]\nCopy" (buffer-string)))
+    (should (equal (emash-composer-text) "draft"))
+    (goto-char (point-min))
+    (search-forward "Copy")
+    (let ((kill-ring nil) (interprogram-cut-function nil))
+      (funcall (lookup-key (get-text-property (1- (point)) 'keymap) (kbd "RET")))
+      (should (equal (car kill-ring)
+                     "Earlier.## **Progress**\n\nWaiting for **task** and `results`.")))))
+
+(ert-deftest emash-core-test-preview-table-and-reset ()
+  (with-temp-buffer
+    (emash-mode)
+    (dolist (chunk '("| A | B |\n| --- | --- |\n" "| one | two |"))
+      (emash-transcript-assistant-chunk chunk)
+      (emash-transcript-flush-stream)
+      (emash-transcript--cancel-preview)
+      (emash-transcript--preview-stream (current-buffer))
+      (should (string-match-p "┼" (buffer-string))))
+    (should (= 1 (how-many "┼" (point-min) (point-max))))
+    (should (string-match-p "one.*two" (buffer-string)))
+    (emash-transcript-assistant-chunk "\n| three | four |")
+    (emash-transcript-flush-stream)
+    (should (timerp emash-transcript--preview-timer))
+    (emash-transcript-reset-state)
+    (should-not emash-transcript--preview-timer)
+    (should-not emash-transcript--previewed)))
+
+(ert-deftest emash-core-test-copy-settles-only-current-turn ()
+  (with-temp-buffer
+    (emash-mode)
+    (emash-transcript-assistant-chunk "old")
+    (emash-transcript-error "failed")
+    (should (string-empty-p emash-transcript--stream-raw))
+    (emash-transcript-user-message "retry")
+    (emash-transcript-assistant-chunk "abc")
+    (emash-transcript-assistant-chunk "**def**")
+    (emash-transcript-finish-turn)
+    (goto-char (point-min))
+    (search-forward "Copy")
+    (let ((kill-ring nil) (interprogram-cut-function nil))
+      (funcall (lookup-key (get-text-property (1- (point)) 'keymap) (kbd "RET")))
+      (should (equal (car kill-ring) "abc**def**")))))
+
+(ert-deftest emash-core-test-undo-draft-across-stream ()
+  (with-temp-buffer
+    (emash-mode)
+    (insert "draft")
+    (undo-boundary)
+    (emash-transcript-assistant-chunk (make-string 60 ?x))
+    (let ((history (buffer-substring (point-min) (emash-composer-start-pos))))
+      (undo-only 1)
+      (should (equal (emash-composer-text) ""))
+      (should (equal history (buffer-string)))
+      (emash-transcript-finish-turn)
+      (undo-redo 1)
+      (should (equal (emash-composer-text) "draft")))))
+
+(ert-deftest emash-core-test-cancel-before-prompt ()
+  (let ((emash-composer--pending-interactions nil)
+        (emash-permission-prompt-policy 'always-prompt)
+        timers cancelled)
+    (cl-letf (((symbol-function 'run-at-time)
+               (lambda (_time _repeat fn &rest args)
+                 (push (lambda () (apply fn args)) timers))))
+      (with-temp-buffer
+        (emash-mode)
+        (dolist (id '(1 2))
+          (emash-composer-enqueue-or-prompt
+           (list :buffer (current-buffer) :id id
+                 :prompt-fn (lambda (_) (ert-fail "Stale prompt"))
+                 :cancel-fn (lambda (it) (push (plist-get it :id) cancelled)))))
+        (emash-composer-cancel-by-id 1)
+        (funcall (cadr timers))
+        (should (= 1 (emash-composer-pending-count (current-buffer)))))
+      (mapc #'funcall timers)
+      (should (equal cancelled '(2)))
+      (should-not emash-composer--pending-interactions))))
+
+(ert-deftest emash-core-test-fragment-boundary-and-index ()
+  (with-temp-buffer
+    (emash-mode)
+    (emash-ui-upsert-fragment "a" :header "a" :body "a" :folded nil)
+    (let ((calls 0) (original (symbol-function 'next-single-property-change)))
+      (cl-letf (((symbol-function 'next-single-property-change)
+                 (lambda (&rest args) (cl-incf calls) (apply original args))))
+        (should-not (emash-ui-find-fragment "missing"))
+        (should (zerop calls))))
+    (emash-ui-upsert-fragment "b" :header "b")
+    (goto-char (car (emash-ui-find-fragment "b")))
+    (push-mark (point) t t)
+    (emash-ui-upsert-fragment "a" :header "a" :body "longer body")
+    (should (equal (get-text-property (point) 'emash-block-id) "b"))
+    (should (= (point) (mark)))))
+
+(ert-deftest emash-core-test-workspace-fallback-stops-at-limit ()
+  (with-temp-buffer
+    (let ((emash-composer-max-files 1))
+      (cl-letf (((symbol-function 'project-current) (lambda (&rest _) 'broken))
+                ((symbol-function 'project-files) (lambda (&rest _) (error "VC failed")))
+                ((symbol-function 'directory-files)
+                 (lambda (&rest _) (list (expand-file-name "one.el")
+                                         (expand-file-name "subdir"))))
+                ((symbol-function 'file-directory-p)
+                 (lambda (path) (should-not (string-suffix-p "subdir" path)) nil)))
+        (should (equal (emash-composer--workspace-files) '("one.el")))))))
+
 (ert-deftest emash-core-test-assistant-visual-indent ()
   (with-temp-buffer
     (emash-mode)
@@ -45,8 +165,35 @@
                        (char-width ch))))))
     w))
 
+(ert-deftest emash-core-test-theme-colors ()
+  "All chat colors come from the active theme."
+  (dolist (face (face-list))
+    (when (string-prefix-p "emash-" (symbol-name face))
+      (should (eq (face-attribute face :foreground) 'unspecified))
+      (should (eq (face-attribute face :background) 'unspecified)))))
+
+(ert-deftest emash-core-test-user-history-band ()
+  (with-temp-buffer
+    (emash-mode)
+    (emash-transcript-user-message "first\nsecond")
+    (emash-transcript-assistant-chunk "reply")
+    (emash-transcript-finish-turn)
+    (goto-char (point-min))
+    (let ((body (get-text-property (point) 'face)))
+      (should (eq body 'emash-user-body-face))
+      (should (eq (face-attribute body :extend) t))
+      (should (eq (face-attribute body :inherit) 'org-block))
+      (should (equal (get-text-property (point) 'line-prefix) "┃ "))
+      (should (equal (get-text-property (point) 'wrap-prefix) "┃ "))
+      (forward-line 1)
+      (should (equal (get-text-property (point) 'line-prefix) "┃ "))
+      (should (looking-at "second"))
+      (should (eq (get-text-property (point) 'face) body))
+      (search-forward "reply")
+      (should-not (eq (get-text-property (1- (point)) 'face) body)))))
+
 (ert-deftest emash-core-test-markdown-rendering ()
-  "Verify headings, fenced code blocks, links, and user-body face defaults."
+  "Verify headings, fenced code blocks and links."
   (with-temp-buffer
     (insert "# Title\n## Sub\n\nSee [pkg](file:///tmp/demo.el) and `foo`.\n\n```elisp\n(message \"hi\")\n```\n")
     (emash-markdown-render-region (point-min) (point-max))
@@ -63,8 +210,6 @@
       (should (eq (face-attribute 'emash-markdown-heading-1-face :inherit)
                   'org-level-1))
       (should-not (eq (face-attribute 'emash-markdown-heading-1-face :underline) t))
-      (should (equal (face-attribute 'emash-user-body-face :background) "#3c3836"))
-      (should (eq (face-attribute 'emash-user-body-face :extend) t))
       (search-forward "pkg")
       (should (equal (get-text-property (1- (point)) 'help-echo)
                      "file:///tmp/demo.el")))))
@@ -223,6 +368,7 @@
           (with-temp-buffer
             (setq default-directory tmp-dir)
             (emash-mode)
+            (setq-local project-find-functions nil)
             (setq-local emash-composer-command-alist-fn
                         (lambda () '(("/compact" . "Compact"))))
             (emash-composer-record-history "one")
@@ -242,7 +388,14 @@
 
             (should (emash-composer-should-auto-approve-p "bash" "git status" 'rules))
             (should-not (emash-composer-should-auto-approve-p "bash" "git status && rm -rf /tmp/x" 'rules))
-            (should (emash-composer-should-auto-approve-p "edit" nil 'rules))
+            (should (emash-composer-should-auto-approve-p "bash" "git status --short" 'rules))
+            (should (emash-composer-should-auto-approve-p "read" nil 'rules))
+            (should-not (emash-composer-should-auto-approve-p "read" "unknown" 'rules))
+            (dolist (tool '("edit" "write"))
+              (should-not (emash-composer-should-auto-approve-p tool nil 'rules))
+              (should-not (emash-composer-should-auto-approve-p tool "ls" 'rules)))
+            (dolist (cmd '("lsdemo" "git statusdemo" "pwd-example" "ls > out" "ls | cat"))
+              (should-not (emash-composer-should-auto-approve-p "bash" cmd 'rules)))
             (should-not (emash-composer-should-auto-approve-p "bash" "git push --force" 'all-safe))))
       (delete-directory tmp-dir t))))
 
@@ -256,6 +409,7 @@
           (with-temp-buffer
             (setq default-directory tmp-dir)
             (emash-mode)
+            (setq-local project-find-functions nil)
             (emash-transcript-assistant-chunk (format "See [link](file://%s#L2) and a.el.\n" f1))
             (emash-transcript-finish-turn)
             (goto-char (point-min))
@@ -324,6 +478,33 @@
     (and bounds
          (not (plist-get (get-text-property (car bounds) 'emash-fragment-state)
                          :folded)))))
+
+(ert-deftest emash-core-test-long-process-fold ()
+  "Fold once past 20 logical lines, preserving manual expansion and prose."
+  (with-temp-buffer
+    (emash-mode)
+    (let* ((short (apply #'concat (make-list 20 "line\n")))
+           (long (concat short "last")))
+      (emash-transcript-thought-chunk short)
+      (should (emash-core-test--fragment-expanded-p "thought-1"))
+      (emash-transcript-thought-chunk "last")
+      (emash-transcript-flush-thought)
+      (should-not (emash-core-test--fragment-expanded-p "thought-1"))
+      (emash-transcript-upsert-tool-card "a" :title "Run" :body short)
+      (should (emash-core-test--fragment-expanded-p "tool-a"))
+      (emash-transcript-upsert-tool-card "a" :title "Run" :body long)
+      (should-not (emash-core-test--fragment-expanded-p "tool-a"))
+      (should-not (string-match-p "last" (buffer-string)))
+      (goto-char (car (emash-ui-find-fragment "tool-a")))
+      (emash-ui-toggle-fold-at-point)
+      (emash-transcript-upsert-tool-card "a" :title "Run" :body (concat long "\nmore"))
+      (should (emash-core-test--fragment-expanded-p "tool-a"))
+      (should (string-match-p "more" (buffer-string)))
+      (emash-transcript-upsert-tool-card "b" :title "Read" :body long)
+      (should-not (emash-core-test--fragment-expanded-p "tool-b"))
+      (emash-transcript-assistant-chunk (concat long " answer"))
+      (emash-transcript-finish-turn)
+      (should (string-match-p (regexp-quote (concat long " answer")) (buffer-string))))))
 
 (ert-deftest emash-core-test-auto-expand-active-fragment ()
   "Verify only the newest thinking/tool fragment is auto-expanded."
@@ -594,3 +775,49 @@ tick, so a meow `,t'/`,l' selection visually grows back to the block start."
 
 (provide 'emash-core-test)
 ;;; emash-core-test.el ends here
+
+(defun emash-test-read (client)
+  (let ((end (+ (float-time) 2)))
+    (with-current-buffer (process-buffer client)
+      (while (and (not (string-search "\n" (buffer-string))) (< (float-time) end))
+        (accept-process-output nil 0.01))
+      (goto-char (point-min))
+      (prog1 (json-parse-string (buffer-substring (point) (line-end-position))
+                                :object-type 'alist)
+        (delete-region (point) (progn (forward-line) (point)))))))
+
+(defmacro emash-test-socket (&rest forms)
+  (declare (indent 0))
+  `(let* ((dir (make-temp-file "emash" t))
+          (path (expand-file-name "sock" dir))
+          (emash-mcp--server nil) (emash-mcp--clients nil) clients)
+     (unwind-protect
+         (cl-flet ((connect ()
+                     (car (push (make-network-process
+                                 :name "emash-test" :family 'local :service path
+                                 :buffer (generate-new-buffer " *emash-test*")
+                                 :coding 'utf-8-unix :noquery t) clients))))
+           (emash-mcp-start path)
+           ,@forms)
+       (dolist (client clients)
+         (delete-process client)
+         (kill-buffer (process-buffer client)))
+       (emash-mcp-stop)
+       (delete-directory dir t))))
+
+(ert-deftest emash-mcp-test-handshake ()
+  (emash-test-socket
+    (let ((a (connect)))
+      (process-send-string a "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{\"clientInfo\":{\"name\":\"中")
+      (process-send-string a "文\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"bad\",\"id\":2}\n")
+      (should (alist-get 'protocolVersion (alist-get 'result (emash-test-read a))))
+      (should (= -32601 (alist-get 'code (alist-get 'error (emash-test-read a))))))))
+
+(ert-deftest emash-mcp-test-two-clients ()
+  (emash-test-socket
+    (delete-process (connect))
+    (let ((a (connect)) (b (connect)))
+      (dolist (client (list a b))
+        (process-send-string client "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}\n"))
+      (dolist (client (list a b))
+        (should (alist-get 'tools (alist-get 'result (emash-test-read client))))))))

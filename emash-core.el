@@ -24,6 +24,7 @@
 (require 'emash-composer)
 (require 'emash-session)
 (require 'emash-chat)
+(require 'emash-mcp)
 
 ;;;###autoload
 (defun emash-core-reload ()
@@ -38,6 +39,7 @@
                   "emash-composer.el"
                   "emash-session.el"
                   "emash-chat.el"
+                  "emash-mcp.el"
                   "emash-core.el")))
     (dolist (face (face-list))
       (when (string-prefix-p "emash-" (symbol-name face))

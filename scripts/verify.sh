@@ -11,6 +11,7 @@ FILES=(
   emash-composer.el
   emash-session.el
   emash-chat.el
+  emash-mcp.el
   emash-core.el
 )
 

@@ -69,8 +69,7 @@
     (_ 'emash-markdown-heading-6-face)))
 
 (defface emash-markdown-code-face
-  '((((background light)) :foreground "#0f766e")
-    (((background dark))  :foreground "#5eead4"))
+  '((t :inherit font-lock-constant-face))
   "Face for inline code and code block content."
   :group 'emash)
 
@@ -80,14 +79,12 @@
   :group 'emash)
 
 (defface emash-markdown-quote-face
-  '((((background light)) :foreground "#475569" :slant italic)
-    (t                    :foreground "#c0c0c0" :slant italic))
+  '((t :inherit org-quote :slant italic))
   "Face for Markdown blockquote text."
   :group 'emash)
 
 (defface emash-markdown-quote-bar-face
-  '((((background light)) :foreground "#64748b" :weight bold)
-    (t                    :foreground "#83a598" :weight bold))
+  '((t :inherit org-table :weight bold))
   "Face for the vertical bar prefix of Markdown blockquotes."
   :group 'emash)
 
