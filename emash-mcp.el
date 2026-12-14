@@ -1,6 +1,7 @@
 ;;; emash-mcp.el --- Local MCP transport for Emash -*- lexical-binding: t; -*-
 
 (require 'json)
+(require 'emash-agent)
 (require 'cl-lib)
 (require 'subr-x)
 
@@ -18,14 +19,91 @@
                             (if code (list :code code :message value) value)))
                      "\n") 'utf-8-unix))))
 
+(defconst emash-mcp--definitions
+  '(("list_agents" "List available Emash roles. Delegate only on explicit user request." [])
+    ("delegate" "Start an Emash session in an absolute local cwd. Return task_id and round."
+     ["agent" "cwd" "task"] "title")
+    ("send" "Queue a follow-up on the same task. Wait for the returned round."
+     ["task_id" "message"])
+    ("wait" "Read one round. Timeout 0-30 seconds, default 30. Ask the user on waiting-user."
+     ["task_id"] "round" "timeout_seconds")
+    ("cancel" "Interrupt the active round and discard queued messages. Does not undo edits."
+     ["task_id"])))
+
+(defun emash-mcp--fields (definition)
+  (append (nth 2 definition) (nthcdr 3 definition)))
+
 (defun emash-mcp--tools ()
-  [(:name "list_agents" :description "List Emash roles"
-     :inputSchema (:type "object" :properties nil :additionalProperties :false))])
+  (vconcat
+   (cl-loop for def in emash-mcp--definitions
+            for props = (make-hash-table :test 'equal)
+            do (dolist (key (emash-mcp--fields def))
+                 (puthash key (pcase key
+                                ("round" '(:type "integer" :minimum 1))
+                                ("timeout_seconds" '(:type "integer" :minimum 0 :maximum 30))
+                                (_ '(:type "string" :minLength 1))) props))
+            collect (list :name (car def) :description (cadr def)
+                          :inputSchema (list :type "object" :properties props
+                                             :required (nth 2 def) :additionalProperties :false)))))
+
+(defun emash-mcp--validate (def args)
+  (unless (and def (hash-table-p args)
+               (seq-every-p (lambda (key) (gethash key args)) (nth 2 def)))
+    (emash-agent--fail "invalid_arguments"))
+  (maphash (lambda (key value)
+             (unless (and (member key (emash-mcp--fields def))
+                          (pcase key
+                            ("round" (and (integerp value) (> value 0)))
+                            ("timeout_seconds" (and (integerp value) (<= 0 value 30)))
+                            (_ (emash-agent--text-p value))))
+               (emash-agent--fail "invalid_arguments")))
+           args))
+
+(defun emash-mcp--result (client id value &optional failed)
+  ;; Some Emacs versions serialize to UTF-8 bytes.  Nested JSON needs text.
+  (let* ((json (json-serialize value))
+         (text (if (multibyte-string-p json) json (decode-coding-string json 'utf-8-unix))))
+    (emash-mcp--reply client id
+                      (list :content (vector (list :type "text" :text text))
+                            :isError (if failed t :false)))))
+
+(defun emash-mcp--wait (client id task args)
+  (let* (done
+         (remove-wait (lambda ()
+                        (setq done t)
+                        (process-put client 'waits
+                                     (assoc-delete-all id (process-get client 'waits)))))
+         (detach (emash-agent-wait
+                  task (gethash "timeout_seconds" args 30)
+                  (lambda (v)
+                    (funcall remove-wait)
+                    (emash-mcp--result client id v))
+                  (gethash "round" args))))
+    (unless done
+      (process-put client 'waits
+                   (cons (cons id (lambda () (funcall detach) (funcall remove-wait)))
+                         (process-get client 'waits))))))
 
 (defun emash-mcp--call (client id params)
-  (if (equal (gethash "name" params) "list_agents")
-      (emash-mcp--reply client id '(:content [(:type "text" :text "{\"agents\":[]}")]))
-    (emash-mcp--reply client id "Unknown tool" -32602)))
+  (let ((name (gethash "name" params))
+        (args (gethash "arguments" params (make-hash-table :test 'equal))))
+    (condition-case err
+        (progn
+          (emash-mcp--validate (assoc name emash-mcp--definitions) args)
+          (let ((task (gethash "task_id" args)))
+            (if (equal name "wait")
+                (emash-mcp--wait client id task args)
+              (emash-mcp--result
+               client id
+               (pcase name
+                 ("list_agents" (emash-agent-list))
+                 ("delegate" (emash-agent-delegate
+                              (gethash "agent" args) (gethash "cwd" args)
+                              (gethash "task" args) (gethash "title" args)))
+                 ("send" (emash-agent-send task (gethash "message" args)))
+                 ("cancel" (emash-agent-cancel task)))))))
+      (emash-agent-error (emash-mcp--result client id (list :error (cadr err)) t))
+      (error (emash-mcp--result client id '(:error "internal_error") t)))))
 
 (defun emash-mcp--request (client req)
   (let* ((id (and (hash-table-p req) (gethash "id" req)))
@@ -92,17 +170,24 @@
                  (equal (file-attribute-user-id attrs) (user-uid))
                  (= #o700 (logand (file-modes dir) #o777)))
       (user-error "Socket directory must be owned by you with mode 0700")))
+  (dolist (backend (delete-dups (mapcar (lambda (p) (plist-get (cdr p) :backend))
+                                        emash-agent-profiles)))
+    (when-let* ((feature (alist-get backend '((codex . codex-emash) (dsh . dsh-emash)))))
+      (condition-case err (require feature nil t)
+        (error (message "Emash: %s" (error-message-string err))))))
   (setq emash-mcp--server
         (make-network-process :name "emash-mcp" :server t :family 'local
                               :service socket-path :noquery t :coding 'binary
                               :filter #'emash-mcp--filter :log #'emash-mcp--accept))
   (process-put emash-mcp--server 'socket
                (cons socket-path (file-attribute-inode-number (file-attributes socket-path))))
+  (add-hook 'kill-emacs-hook #'emash-mcp-stop)
   (message "Emash MCP listening on %s" socket-path))
 
 (defun emash-mcp-stop ()
   "Stop the listener and release RPC waits.  Keep running tasks."
   (interactive)
+  (remove-hook 'kill-emacs-hook #'emash-mcp-stop)
   (when emash-mcp--server
     (let* ((socket (process-get emash-mcp--server 'socket))
            (path (car socket)))
@@ -110,7 +195,7 @@
       (setq emash-mcp--server nil)
       (when (equal (cdr socket) (file-attribute-inode-number (file-attributes path)))
         (delete-file path)))
-    (dolist (client emash-mcp--clients) (delete-process client))
+    (dolist (client (copy-sequence emash-mcp--clients)) (delete-process client))
     (setq emash-mcp--clients nil)))
 
 (provide 'emash-mcp)

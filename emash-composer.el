@@ -430,15 +430,27 @@ When SYNC-P is non-nil, dispatch synchronously."
       (emash-composer--dispatch-pending item)
     (run-at-time 0 nil #'emash-composer--dispatch-pending item)))
 
+(defun emash-composer--origin (item)
+  (let ((buf (plist-get item :buffer)))
+    (format "%s · %s · %s"
+            (if (buffer-live-p buf) (buffer-name buf) "Emash")
+            (if (buffer-live-p buf) (buffer-local-value 'default-directory buf) "")
+            (plist-get item :title))))
+
 (defun emash-composer-answer-pending (&optional buffer)
-  "Answer the next pending interaction (preferring BUFFER if given)."
+  "Prefer BUFFER, otherwise select a pending interaction by origin."
   (interactive)
-  (let ((item (or (and buffer
-                       (cl-find-if (lambda (it) (eq (plist-get it :buffer) buffer))
-                                   emash-composer--pending-interactions))
-                  (car emash-composer--pending-interactions))))
-    (unless item
-      (user-error "No pending approval or question requests"))
+  (let* ((pending emash-composer--pending-interactions)
+         (local (and buffer (cl-find buffer pending :key (lambda (it) (plist-get it :buffer)))))
+         (item (cond (local local)
+                     ((not (cdr pending)) (car pending))
+                     (t
+                      (let ((choices
+                             (cl-loop for it in pending for i from 1
+                                      collect (cons (format "%d · %s" i (emash-composer--origin it)) it))))
+                        (cdr (assoc (completing-read "Emash: " choices nil t) choices)))))))
+    (unless (and item (memq item emash-composer--pending-interactions))
+      (user-error "No matching pending approval or question"))
     (emash-composer--prompt-item item)))
 
 (defun emash-composer-cancel-pending-for-buffer (buffer)
@@ -451,10 +463,13 @@ When SYNC-P is non-nil, dispatch synchronously."
         (push item kept)))
     (setq emash-composer--pending-interactions (nreverse kept))))
 
-(defun emash-composer-cancel-by-id (id)
-  "Drop any queued interaction matching `:id' ID and refresh mode-lines."
+(defun emash-composer-cancel-by-id (id &optional tag client)
+  "Drop ID scoped to TAG and CLIENT and refresh mode-lines."
   (setq emash-composer--pending-interactions
-        (cl-remove-if (lambda (it) (equal (plist-get it :id) id))
+        (cl-remove-if (lambda (it)
+                         (and (equal (plist-get it :id) id)
+                              (or (not tag) (eq tag (plist-get it :tag)))
+                              (or (not client) (equal client (plist-get it :client-id)))))
                       emash-composer--pending-interactions))
   (dolist (buf (buffer-list))
     (when (buffer-live-p buf)
@@ -484,6 +499,7 @@ When SYNC-P is non-nil, dispatch synchronously."
   "Toggle buffer-local client auto-approval between off and `all-safe'.
 With prefix argument CHOOSE (`C-u C-c C-t'), pick a specific policy."
   (interactive "P")
+  (when (bound-and-true-p emash-agent-current) (user-error "Delegated chat requires approval"))
   (let* ((choices '(("off (always ask)" . nil)
                     ("rules (safe tools/commands + denylist)" . rules)
                     ("all-safe (auto-approve except dangerous commands)" . all-safe)

@@ -773,8 +773,6 @@ tick, so a meow `,t'/`,l' selection visually grows back to the block start."
       (emash-transcript--render-thought)
       (should (string-match-p "再追加一句" (buffer-string))))))
 
-(provide 'emash-core-test)
-;;; emash-core-test.el ends here
 
 (defun emash-test-read (client)
   (let ((end (+ (float-time) 2)))
@@ -788,8 +786,8 @@ tick, so a meow `,t'/`,l' selection visually grows back to the block start."
 
 (defmacro emash-test-socket (&rest forms)
   (declare (indent 0))
-  `(let* ((dir (make-temp-file "emash" t))
-          (path (expand-file-name "sock" dir))
+  `(let* ((socket-dir (make-temp-file "emash" t))
+          (path (expand-file-name "sock" socket-dir))
           (emash-mcp--server nil) (emash-mcp--clients nil) clients)
      (unwind-protect
          (cl-flet ((connect ()
@@ -803,7 +801,7 @@ tick, so a meow `,t'/`,l' selection visually grows back to the block start."
          (delete-process client)
          (kill-buffer (process-buffer client)))
        (emash-mcp-stop)
-       (delete-directory dir t))))
+       (delete-directory socket-dir t))))
 
 (ert-deftest emash-mcp-test-handshake ()
   (emash-test-socket
@@ -821,3 +819,203 @@ tick, so a meow `,t'/`,l' selection visually grows back to the block start."
         (process-send-string client "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}\n"))
       (dolist (client (list a b))
         (should (alist-get 'tools (alist-get 'result (emash-test-read client))))))))
+
+(defmacro emash-test-jobs (&rest body)
+  (declare (indent 0))
+  `(let* ((dir (make-temp-file "emash-root" t))
+          (emash-agent-profiles '(("test" :backend mock :model "m" :effort "high" :access read-only)))
+          (emash-agent-allowed-roots (list dir))
+          (emash-agent--tasks (make-hash-table :test 'equal))
+          (emash-agent--backends nil)
+          (emash-composer--pending-interactions nil)
+          (emash-agent-confirm nil)
+          sent
+          (send (lambda (job n text)
+                  (push text sent)
+                  (emash-agent-update job n 'progress))))
+     (unwind-protect
+         (progn
+           (emash-agent-register-backend 'mock :start send :send send
+                                         :cancel (lambda (job n) (emash-agent-update job n 'cancelled)))
+           ,@body)
+       (delete-directory dir t))))
+
+(ert-deftest emash-agent-test-cwd ()
+  (emash-test-jobs
+    (make-symbolic-link "/tmp" (expand-file-name "escape" dir))
+    (dolist (bad (list "/tmp" "/ssh:host:/tmp" "." (concat dir "/escape")))
+      (should-error (emash-agent-delegate "test" bad "task") :type 'emash-agent-error))
+    (should-error (emash-agent-delegate "test" dir "  "))
+    (should-error (emash-agent-delegate "missing" dir "task"))
+    (let ((emash-agent-allowed-roots nil))
+      (should-error (emash-agent-delegate "test" dir "task")))))
+
+(ert-deftest emash-agent-test-queued-rounds ()
+  (emash-test-jobs
+    (let* ((id (plist-get (emash-agent-delegate "test" dir "one") :task_id))
+           (job (gethash id emash-agent--tasks)) answer)
+      (emash-agent-wait id 30 (lambda (v) (setq answer v)))
+      (should (equal "queued" (plist-get (emash-agent-send id "two") :status)))
+      (emash-agent-send id "three")
+      (sleep-for .02)
+      (should (equal sent '("one")))
+      (emash-agent-update job 1 'completed "first")
+      (sleep-for .02)
+      (emash-agent-update job 1 'completed "old")
+      (should (equal (plist-get answer :result) "first"))
+      (should (equal sent '("two" "one")))
+      (emash-agent-update job 2 'permission)
+      (emash-agent-wait id 0 (lambda (v) (setq answer v)))
+      (should (plist-get answer :blocked_by))
+      (emash-agent-cancel id)
+      (emash-agent-update job 2 'completed "late")
+      (emash-agent-wait id 0 (lambda (v) (setq answer v)))
+      (should (equal "cancelled" (plist-get answer :status)))
+      (emash-agent-wait id 0 (lambda (v) (setq answer v)) 1)
+      (should (equal (plist-get answer :result) "first"))
+      (should-error (emash-agent-send id "four")))))
+
+(ert-deftest emash-agent-test-pending-origin ()
+  (let* ((a (generate-new-buffer " *first*"))
+         (b (generate-new-buffer " *second*"))
+         (emash-composer--pending-interactions nil)
+         (emash-permission-prompt-policy 'always-queue)
+         seen)
+    (unwind-protect
+        (progn
+          (dolist (buf (list a b))
+            (emash-composer-enqueue-or-prompt
+             (list :buffer buf :id "a" :title "same"
+                   :prompt-fn (lambda (item) (push (plist-get item :buffer) seen)))))
+          (cl-letf (((symbol-function 'completing-read)
+                     (lambda (_ choices &rest _) (caar (last choices)))))
+            (emash-composer-answer-pending (current-buffer)))
+          (should (equal seen (list b)))
+          (should (= (emash-composer-pending-count a) 1)))
+      (kill-buffer a) (kill-buffer b))))
+
+(ert-deftest emash-agent-test-confirm ()
+  (emash-test-jobs
+    (let* ((emash-agent-confirm t)
+           (v (emash-agent-delegate "test" dir "task"))
+           (item (car emash-composer--pending-interactions)))
+      (should (equal "waiting-user" (plist-get v :status)))
+      (emash-agent-cancel (plist-get v :task_id))
+      (should-not emash-composer--pending-interactions)
+      (emash-composer--dispatch-pending item)
+      (should-not sent))))
+
+(ert-deftest emash-mcp-test-delegate-roundtrip ()
+  (emash-test-jobs
+    (let (response)
+      (cl-letf (((symbol-function 'emash-mcp--reply)
+                 (lambda (_ _id value &optional _code)
+                   (setq response (json-parse-string
+                                   (plist-get (aref (plist-get value :content) 0) :text)
+                                   :object-type 'alist)))))
+        (cl-flet ((call (name args)
+                    (emash-mcp--call nil 1 (json-parse-string
+                                            (json-serialize (list :name name :arguments args))))))
+          (call "delegate" (list :agent "test" :cwd dir :task "hi" :access "all"))
+          (should (alist-get 'error response))
+          (call "delegate" (list :agent "test" :cwd dir :task "hi"))
+          (let ((id (alist-get 'task_id response)))
+            (should (stringp id))
+            (call "send" (list :task_id id :message "again"))
+            (should (= (alist-get 'round response) 2))
+            (call "wait" (list :task_id id :timeout_seconds 31))
+            (should (alist-get 'error response))
+            (call "cancel" (list :task_id id))
+            (should (equal "cancelled" (alist-get 'status response)))))))))
+
+(ert-deftest emash-mcp-test-wait-cancel ()
+  (emash-test-jobs
+    (emash-test-socket
+      (let* ((client (connect))
+             (id (plist-get (emash-agent-delegate "test" dir "test") :task_id))
+             (job (emash-agent--get id)))
+        (process-send-string
+         client (format "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"wait\",\"arguments\":{\"task_id\":\"%s\"}}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n" id))
+        (should (= 2 (alist-get 'id (emash-test-read client))))
+        (should (emash-agent-task-waiters job))
+        (process-send-string client "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n")
+        (should (= 3 (alist-get 'id (emash-test-read client))))
+        (should-not (emash-agent-task-waiters job))
+        (should (emash-agent-active-p job 1))
+        (emash-agent-update job 1 'completed "done")))))
+
+(ert-deftest emash-agent-test-profiles ()
+  (emash-test-jobs
+    (should (= 1 (length (plist-get (emash-agent-list) :agents))))
+    (let ((emash-agent-allowed-roots (list (expand-file-name "~"))))
+      (should-error (emash-agent-delegate "test" "~/" "hello") :type 'emash-agent-error))
+    (let ((emash-agent-profiles '(("unsafe" :backend mock :model "m" :effort "low"
+                                   :access workspace-write))))
+      (should (equal (emash-agent-list) '(:agents []))))
+    (emash-agent-register-backend 'mock :start send :send send :cancel #'ignore
+                                  :available (lambda () nil))
+    (should (equal (emash-agent-list) '(:agents [])))))
+
+(ert-deftest emash-agent-test-shared-directory ()
+  (emash-test-jobs
+    (let* ((a (expand-file-name "a/src" dir))
+           (b (expand-file-name "b/src" dir))
+           (buf (generate-new-buffer " *unsaved*")))
+      (make-directory a t) (make-directory b t)
+      (unwind-protect
+          (progn
+            (with-current-buffer buf
+              (setq buffer-file-name (expand-file-name "draft" b))
+              (insert "pending edit"))
+            (let* ((id1 (plist-get (emash-agent-delegate "test" a "one") :task_id))
+                   (id2 (plist-get (emash-agent-delegate "test" b "two") :task_id)))
+              (emash-agent-cancel id1)
+              (sleep-for .03)
+              (should (equal sent '("two")))
+              (should (file-equal-p b (emash-agent-task-cwd (emash-agent--get id2))))
+              (should (buffer-modified-p buf))
+              (should-not (file-exists-p (expand-file-name "draft" b)))))
+        (with-current-buffer buf (set-buffer-modified-p nil))
+        (kill-buffer buf)))))
+
+(ert-deftest emash-agent-test-wait-once ()
+  (emash-test-jobs
+    (let* ((id (plist-get (emash-agent-delegate "test" dir "go") :task_id))
+           (job (emash-agent--get id))
+           results)
+      (should-error (emash-agent-wait id 0 #'ignore 9) :type 'emash-agent-error)
+      (dotimes (_ 2)
+        (emash-agent-wait id 30 (lambda (v) (push (plist-get v :status) results))))
+      (emash-agent-update job 1 'input-needed)
+      (emash-agent-update job 1 'progress)
+      (emash-agent-update job 1 'completed "done")
+      (should (equal results '("waiting-user" "waiting-user")))
+      (should-not (emash-agent-task-waiters job)))))
+
+(ert-deftest emash-mcp-test-reconnect-roundtrip ()
+  (emash-test-jobs
+    (emash-test-socket
+      (let ((client (connect)))
+        (cl-flet ((call (name args)
+                    (process-send-string
+                     client (concat (json-serialize
+                                     (list :jsonrpc "2.0" :id 9 :method "tools/call"
+                                           :params (list :name name :arguments args))) "\n"))
+                    (let* ((response (emash-test-read client))
+                           (result (alist-get 'result response))
+                           (content (aref (alist-get 'content result) 0)))
+                      (json-parse-string (alist-get 'text content) :object-type 'alist))))
+          (let* ((first (call "delegate" (list :agent "test" :cwd dir :task "检查")))
+                 (id (alist-get 'task_id first))
+                 (job (emash-agent--get id)))
+            (should (= 1 (alist-get 'round first)))
+            (should (= 2 (alist-get 'round (call "send" (list :task_id id :message "复查")))))
+            (delete-process client)
+            (setq client (connect))
+            (run-at-time .03 nil #'emash-agent-update job 1 'completed "测试失败")
+            (should (equal "测试失败" (alist-get 'result (call "wait" (list :task_id id :round 1)))))
+            (should (equal "cancelled" (alist-get 'status (call "cancel" (list :task_id id)))))
+            (should (equal "测试失败" (alist-get 'result (call "wait" (list :task_id id :round 1)))))))))))
+
+(provide 'emash-core-test)
+;;; emash-core-test.el ends here

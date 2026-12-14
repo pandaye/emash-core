@@ -29,3 +29,28 @@ interrupt enumeration. If project lookup fails, the directory scan stops at
 ```bash
 bash scripts/verify.sh
 ```
+
+## Optional local delegation
+
+Set `emash-agent-allowed-roots` and `emash-agent-profiles` (both empty by
+default). Run `M-x emash-mcp-start` with a new socket inside a private 0700
+directory. Each trusted local client runs `socat STDIO UNIX-CONNECT:/absolute/path`
+as an MCP stdio server. OpenSSL generates opaque task IDs. Keep
+`emash-agent-confirm` enabled for shared clients. Use C-c C-a to approve
+in Emash. The optional [dispatch skill](skills/emash-dispatch/SKILL.md)
+describes the review cycle.
+
+| Tool | Example arguments |
+|---|---|
+| list_agents | `{}` |
+| delegate | `{"agent":"codex-reviewer","cwd":"/project","task":"Review the diff"}` |
+| wait | `{"task_id":"<id>","round":1,"timeout_seconds":20}` |
+| send | `{"task_id":"<id>","message":"Recheck the fix"}` |
+| cancel | `{"task_id":"<id>"}` |
+
+Use the returned round for each wait (0–30 seconds, default 30). A timeout
+returns current state. Follow-ups queue on the same session. Anyone with
+the ID can send or cancel. Codex requires read-only access and DSH requires
+a trusted workspace-write preset with manual approval. The directory list
+controls launch only. Save files before review. Cancel does not undo edits.
+`M-x emash-mcp-stop` drops connections, keeping tasks until Emacs exits.

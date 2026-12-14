@@ -24,6 +24,7 @@
 (require 'emash-composer)
 (require 'emash-session)
 (require 'emash-chat)
+(require 'emash-agent)
 (require 'emash-mcp)
 
 ;;;###autoload
@@ -39,6 +40,7 @@
                   "emash-composer.el"
                   "emash-session.el"
                   "emash-chat.el"
+                  "emash-agent.el"
                   "emash-mcp.el"
                   "emash-core.el")))
     (dolist (face (face-list))
