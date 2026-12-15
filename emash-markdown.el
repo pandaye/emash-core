@@ -431,6 +431,7 @@
           out-lines)
     (push sep-line out-lines)
     (dolist (row body-rows)
+      (when (> row-idx 0) (push sep-line out-lines))
       (let ((rface (when (= (mod row-idx 2) 1)
                      'emash-markdown-table-zebra-face)))
         (push (funcall render-row row rface) out-lines)
