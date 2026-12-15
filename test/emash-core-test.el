@@ -817,7 +817,9 @@ tick, so a meow `,t'/`,l' selection visually grows back to the block start."
     (let ((a (connect)))
       (process-send-string a "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{\"clientInfo\":{\"name\":\"中")
       (process-send-string a "文\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"bad\",\"id\":2}\n")
-      (should (alist-get 'protocolVersion (alist-get 'result (emash-test-read a))))
+      (let ((result (alist-get 'result (emash-test-read a))))
+        (should (alist-get 'protocolVersion result))
+        (should (string-search "mcp__emash__list_agents" (alist-get 'instructions result))))
       (should (= -32601 (alist-get 'code (alist-get 'error (emash-test-read a))))))))
 
 (ert-deftest emash-mcp-test-two-clients ()
@@ -858,6 +860,15 @@ tick, so a meow `,t'/`,l' selection visually grows back to the block start."
     (should-error (emash-agent-delegate "missing" dir "task"))
     (let ((emash-agent-allowed-roots nil))
       (should-error (emash-agent-delegate "test" dir "task")))))
+
+(ert-deftest emash-agent-test-all-local-directories ()
+  (emash-test-jobs
+    (let ((emash-agent-allowed-roots t))
+      (dolist (bad (list "/ssh:host:/tmp" "." (expand-file-name "missing" dir)))
+        (should-error (emash-agent--cwd bad) :type 'emash-agent-error))
+      (emash-agent-delegate "test" temporary-file-directory "first")
+      (sleep-for .03)
+      (should (equal sent '("first"))))))
 
 (ert-deftest emash-agent-test-queued-rounds ()
   (emash-test-jobs

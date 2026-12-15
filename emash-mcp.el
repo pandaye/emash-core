@@ -20,8 +20,8 @@
                      "\n") 'utf-8-unix))))
 
 (defconst emash-mcp--definitions
-  '(("list_agents" "List available Emash roles. Delegate only on explicit user request." [])
-    ("delegate" "Start an Emash session in an absolute local cwd. Return task_id and round."
+  '(("list_agents" "Discover Codex, DSH (DeepSeek) and other configured Emash agents. No task is started." [])
+    ("delegate" "Delegate to an Emash agent from list_agents for review or coding in an absolute local cwd. Return task_id and round."
      ["agent" "cwd" "task"] "title")
     ("send" "Queue a follow-up on the same task. Wait for the returned round."
      ["task_id" "message"])
@@ -124,8 +124,14 @@
       (pcase method
         ("initialize"
          (emash-mcp--reply
-          client id '(:protocolVersion "2025-06-18" :capabilities (:tools nil)
-                      :serverInfo (:name "emash" :version "1.0"))))
+          client id (list :protocolVersion "2025-06-18" :capabilities '(:tools nil)
+                          :serverInfo '(:name "emash" :version "1.0")
+                          :instructions
+                          (concat "For Codex reviews or DSH (DeepSeek) coding via Emash, "
+                                  "call list_agents (mcp__emash__list_agents in DSH) first. "
+                                  "This discovery call starts no task. Use the returned role "
+                                  "with delegate only on explicit user request. "
+                                  "No local CLI or shell lookup is needed."))))
         ("ping" (emash-mcp--reply client id nil))
         ("tools/list" (emash-mcp--reply client id (list :tools (emash-mcp--tools))))
         ("tools/call" (if (hash-table-p params) (emash-mcp--call client id params)

@@ -33,7 +33,9 @@ bash scripts/verify.sh
 ## Optional local delegation
 
 Set `emash-agent-allowed-roots` and `emash-agent-profiles` (both empty by
-default). Run `M-x emash-mcp-start` with a new socket inside a private 0700
+default). Set the roots option to `t` to allow all existing local directories
+or supply a list of directory trees to restrict delegation.
+Run `M-x emash-mcp-start` with a new socket inside a private 0700
 directory. Each trusted local client runs `socat STDIO UNIX-CONNECT:/absolute/path`
 as an MCP stdio server. OpenSSL generates opaque task IDs. Keep
 `emash-agent-confirm` enabled for shared clients. Use C-c C-a to approve

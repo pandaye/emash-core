@@ -5,8 +5,11 @@
 (require 'emash-chat)
 
 (defcustom emash-agent-allowed-roots nil
-  "Local directories in which delegation may start.  Empty denies all."
-  :type '(repeat directory) :group 'emash)
+  "Directory trees allowed for delegation.
+Use t for all existing local directories.  An empty list denies all."
+  :type '(choice (const :tag "All local directories" t)
+                 (repeat directory))
+  :group 'emash)
 
 (defcustom emash-agent-profiles nil
   "Role names mapped to :backend, :model, :effort and :access plists.
@@ -59,14 +62,17 @@ Keep enabled with shared clients that cannot identify the caller."
 
 (defun emash-agent--cwd (dir)
   (unless (and (stringp dir) (string-prefix-p "/" dir) (not (file-remote-p dir))
-               (file-directory-p dir)
-               (cl-some (lambda (root)
-                          (and (file-name-absolute-p root) (not (file-remote-p root))
-                               (file-directory-p root)
-                               (or (file-equal-p dir root) (file-in-directory-p dir root))))
-                        emash-agent-allowed-roots))
+               (file-directory-p dir))
     (emash-agent--fail "invalid_cwd"))
-  (file-name-as-directory (file-truename dir)))
+  (let ((path (file-name-as-directory (file-truename dir))))
+    (unless (or (eq emash-agent-allowed-roots t)
+                (cl-some (lambda (root)
+                           (and (file-name-absolute-p root) (not (file-remote-p root))
+                                (file-directory-p root)
+                                (or (file-equal-p path root) (file-in-directory-p path root))))
+                         emash-agent-allowed-roots))
+      (emash-agent--fail "invalid_cwd"))
+    path))
 
 (defun emash-agent--id ()
   (with-temp-buffer
