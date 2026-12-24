@@ -25,8 +25,10 @@
      ["agent" "cwd" "task"] "title")
     ("send" "Queue a follow-up on the same task. Wait for the returned round."
      ["task_id" "message"])
-    ("wait" "Read one round. Timeout 0-30 seconds, default 30. Ask the user on waiting-user."
+    ("wait" "Read one round. Timeout 0-30 seconds, default 30. On waiting-user with interactions, answer questions or ask the user; permissions require the user."
      ["task_id"] "round" "timeout_seconds")
+    ("answer" "Answer or reject a pending question interaction returned by wait. Cannot approve permissions."
+     ["task_id" "interaction_id"] "answers" "reject")
     ("cancel" "Interrupt the active round and discard queued messages. Does not undo edits."
      ["task_id"])))
 
@@ -41,10 +43,40 @@
                  (puthash key (pcase key
                                 ("round" '(:type "integer" :minimum 1))
                                 ("timeout_seconds" '(:type "integer" :minimum 0 :maximum 30))
+                                ("reject" '(:type "boolean"))
+                                ("answers"
+                                 (let ((item-props (make-hash-table :test 'equal)))
+                                   (puthash "id" '(:type "string" :minLength 1) item-props)
+                                   (puthash "selected" '(:type "array" :items (:type "string")) item-props)
+                                   (puthash "custom" '(:type "string") item-props)
+                                   (list :type "array"
+                                         :items (list :type "object"
+                                                      :properties item-props
+                                                      :required ["id"]
+                                                      :additionalProperties :false))))
                                 (_ '(:type "string" :minLength 1))) props))
             collect (list :name (car def) :description (cadr def)
                           :inputSchema (list :type "object" :properties props
                                              :required (nth 2 def) :additionalProperties :false)))))
+
+(defun emash-mcp--valid-answers-p (value)
+  "Return non-nil when VALUE is a valid MCP `answers' array."
+  (and (vectorp value)
+       (seq-every-p
+        (lambda (item)
+          (and (hash-table-p item)
+               (emash-agent--text-p (gethash "id" item))
+               (let ((ok t))
+                 (maphash (lambda (k v)
+                            (unless (pcase k
+                                      ("id" (emash-agent--text-p v))
+                                      ("selected" (and (vectorp v) (seq-every-p #'stringp v)))
+                                      ("custom" (stringp v))
+                                      (_ nil))
+                              (setq ok nil)))
+                          item)
+                 ok)))
+        value)))
 
 (defun emash-mcp--validate (def args)
   (unless (and def (hash-table-p args)
@@ -55,9 +87,17 @@
                           (pcase key
                             ("round" (and (integerp value) (> value 0)))
                             ("timeout_seconds" (and (integerp value) (<= 0 value 30)))
+                            ("reject" (memq value '(t :false)))
+                            ("answers" (emash-mcp--valid-answers-p value))
                             (_ (emash-agent--text-p value))))
                (emash-agent--fail "invalid_arguments")))
-           args))
+           args)
+  (when (equal (car def) "answer")
+    (let ((has-answers (not (eq (gethash "answers" args 'missing) 'missing)))
+          (reject (eq (gethash "reject" args) t)))
+      (unless (or (and reject (not has-answers))
+                  (and (not reject) has-answers))
+        (emash-agent--fail "invalid_arguments")))))
 
 (defun emash-mcp--result (client id value &optional failed)
   ;; Some Emacs versions serialize to UTF-8 bytes.  Nested JSON needs text.
@@ -101,6 +141,10 @@
                               (gethash "agent" args) (gethash "cwd" args)
                               (gethash "task" args) (gethash "title" args)))
                  ("send" (emash-agent-send task (gethash "message" args)))
+                 ("answer" (emash-agent-answer
+                            task (gethash "interaction_id" args)
+                            (gethash "answers" args)
+                            (eq (gethash "reject" args) t)))
                  ("cancel" (emash-agent-cancel task)))))))
       (emash-agent-error (emash-mcp--result client id (list :error (cadr err)) t))
       (error (emash-mcp--result client id '(:error "internal_error") t)))))
@@ -131,6 +175,9 @@
                                   "call list_agents (mcp__emash__list_agents in DSH) first. "
                                   "This discovery call starts no task. Use the returned role "
                                   "with delegate only on explicit user request. "
+                                  "When wait returns waiting-user with question interactions, "
+                                  "decide whether you can answer directly via answer or must ask the user; "
+                                  "permission prompts always require the user in Emacs. "
                                   "No local CLI or shell lookup is needed."))))
         ("ping" (emash-mcp--reply client id nil))
         ("tools/list" (emash-mcp--reply client id (list :tools (emash-mcp--tools))))

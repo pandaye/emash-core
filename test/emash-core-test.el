@@ -1037,5 +1037,81 @@ tick, so a meow `,t'/`,l' selection visually grows back to the block start."
             (should (equal "cancelled" (alist-get 'status (call "cancel" (list :task_id id)))))
             (should (equal "测试失败" (alist-get 'result (call "wait" (list :task_id id :round 1)))))))))))
 
+(ert-deftest emash-mcp-test-answer-question-and-block-permission ()
+  (emash-test-jobs
+    (let* ((buf (generate-new-buffer " *emash-q*"))
+           (emash-permission-prompt-policy 'always-queue)
+           (resolved nil)
+           response)
+      (unwind-protect
+          (cl-letf (((symbol-function 'emash-mcp--reply)
+                     (lambda (_ _id value &optional _code)
+                       (setq response (json-parse-string
+                                       (plist-get (aref (plist-get value :content) 0) :text)
+                                       :object-type 'alist)))))
+            (cl-flet ((call (name args)
+                        (emash-mcp--call nil 1 (json-parse-string
+                                                (json-serialize (list :name name :arguments args))))))
+              (should (seq-some (lambda (tool) (equal (plist-get tool :name) "answer"))
+                                (emash-mcp--tools)))
+              (let* ((id (plist-get (emash-agent-delegate "test" dir "work") :task_id))
+                     (job (emash-agent--get id)))
+                (sleep-for .02)
+                (setf (emash-agent-task-buffer job) buf)
+                ;; Enqueue both a permission item and a question item
+                (emash-composer-enqueue-or-prompt
+                 (list :id "perm-1" :round 1 :kind 'approval :buffer buf :title "Run rm"))
+                (emash-composer-enqueue-or-prompt
+                 (list :id "q-1" :round 1 :kind 'question :buffer buf :title "Ask"
+                       :questions (vector (list :id "choice" :question "Pick one?"
+                                                :multi_select :false
+                                                :options (vector (list :label "A") (list :label "B"))))
+                       :answer-fn (lambda (it ans rej)
+                                    (push (list (plist-get it :id) ans rej) resolved))))
+                (emash-agent-update job 1 'input-needed)
+                ;; wait(0) exposes only the question interaction, not the permission
+                (let (snap)
+                  (emash-agent-wait id 0 (lambda (v) (setq snap v)))
+                  (should (equal (plist-get snap :status) "waiting-user"))
+                  (should (= (length (plist-get snap :interactions)) 1))
+                  (should (equal (plist-get (aref (plist-get snap :interactions) 0) :interaction_id)
+                                 "q-1")))
+                ;; Permission cannot be answered via MCP
+                (call "answer" (list :task_id id :interaction_id "perm-1"
+                                     :answers (vector (list :id "choice" :selected ["A"]))))
+                (should (equal (alist-get 'error response) "interaction_not_answerable"))
+                ;; Unknown question ID is rejected
+                (call "answer" (list :task_id id :interaction_id "q-1"
+                                     :answers (vector (list :id "wrong" :selected ["A"]))))
+                (should (equal (alist-get 'error response) "invalid_arguments"))
+                ;; Both answers and reject together are invalid
+                (call "answer" (list :task_id id :interaction_id "q-1" :reject t
+                                     :answers (vector (list :id "choice" :selected ["A"]))))
+                (should (equal (alist-get 'error response) "invalid_arguments"))
+                ;; Valid answer resolves question; permission still keeps status waiting-user
+                (call "answer" (list :task_id id :interaction_id "q-1"
+                                     :answers (vector (list :id "choice" :selected ["A"]))))
+                (should-not (alist-get 'error response))
+                (should (equal (alist-get 'status response) "waiting-user"))
+                (should-not (alist-get 'interactions response))
+                (should (= (length resolved) 1))
+                (should (equal (caar resolved) "q-1"))
+                ;; Answering again fails cleanly
+                (call "answer" (list :task_id id :interaction_id "q-1" :reject t))
+                (should (equal (alist-get 'error response) "interaction_not_found"))
+                ;; Clear permission and test reject transitions back to running
+                (setq emash-composer--pending-interactions nil)
+                (emash-composer-enqueue-or-prompt
+                 (list :id "q-2" :round 1 :kind 'question :buffer buf :title "Ask 2"
+                       :questions (vector (list :id "q2" :question "Continue?"
+                                                :multi_select :false :options []))
+                       :answer-fn (lambda (it ans rej)
+                                    (push (list (plist-get it :id) ans rej) resolved))))
+                (emash-agent-update job 1 'input-needed)
+                (call "answer" (list :task_id id :interaction_id "q-2" :reject t))
+                (should (equal (alist-get 'status response) "running"))
+                (should (eq (nth 2 (car resolved)) t)))))
+        (kill-buffer buf)))))
+
 (provide 'emash-core-test)
 ;;; emash-core-test.el ends here

@@ -90,14 +90,43 @@ Keep enabled with shared clients that cannot identify the caller."
   (and (= n (emash-agent-task-round job))
        (memq (emash-agent-task-status job) '(starting running waiting-user))))
 
+(defun emash-agent--pending-questions (job)
+  "Return a vector of answerable pending question plists for JOB, or nil."
+  (let ((buf (emash-agent-task-buffer job))
+        (round (emash-agent-task-round job))
+        (items nil))
+    (when (buffer-live-p buf)
+      (dolist (it emash-composer--pending-interactions)
+        (when (and (eq (plist-get it :buffer) buf)
+                   (eq (plist-get it :kind) 'question)
+                   (stringp (plist-get it :id))
+                   (functionp (plist-get it :answer-fn))
+                   (or (null (plist-get it :round))
+                       (equal (plist-get it :round) round)))
+          (push (list :interaction_id (plist-get it :id)
+                      :kind "question"
+                      :questions (or (plist-get it :questions) []))
+                items))))
+    (when items
+      (vconcat (nreverse items)))))
+
 (defun emash-agent--snapshot (job n)
   (let ((v (gethash n (emash-agent-task-history job))))
     (unless v (emash-agent--fail "unknown_round"))
-    (if (and (equal (plist-get v :status) "queued")
+    (let ((questions (and (eq (emash-agent-task-status job) 'waiting-user)
+                          (emash-agent--pending-questions job))))
+      (cond
+       ((and (equal (plist-get v :status) "queued")
              (eq (emash-agent-task-status job) 'waiting-user))
-        (append v (list :blocked_by (list :round (emash-agent-task-round job)
-                                         :status "waiting-user")))
-      v)))
+        (append v (list :blocked_by
+                        (append (list :round (emash-agent-task-round job)
+                                      :status "waiting-user")
+                                (when questions (list :interactions questions))))))
+       ((and (= n (emash-agent-task-round job))
+             (equal (plist-get v :status) "waiting-user")
+             questions)
+        (append v (list :interactions questions)))
+       (t v)))))
 
 (defun emash-agent--save (job n status &optional extra)
   (puthash n (append (list :task_id (emash-agent-task-id job) :round n
@@ -271,6 +300,65 @@ Return a function to detach this wait without stopping the task."
         (message "Emash: unsaved edits in %s, delegation uses disk files" dir))
       (puthash id job emash-agent--tasks)
       (emash-agent-send id task))))
+
+(defun emash-agent--validate-answers (item answers)
+  "Validate ANSWERS sequence against pending question ITEM."
+  (unless (sequencep answers)
+    (emash-agent--fail "invalid_arguments"))
+  (let* ((qs (plist-get item :questions))
+         (known (when (sequencep qs)
+                  (cl-loop for q across qs
+                           when (stringp (plist-get q :id))
+                           collect (plist-get q :id)))))
+    (seq-doseq (ans answers)
+      (unless (hash-table-p ans)
+        (emash-agent--fail "invalid_arguments"))
+      (let ((qid (gethash "id" ans))
+            (sel (gethash "selected" ans))
+            (custom (gethash "custom" ans)))
+        (unless (and (emash-agent--text-p qid)
+                     (or (null known) (member qid known))
+                     (or (null sel)
+                         (and (sequencep sel)
+                              (seq-every-p #'stringp sel)))
+                     (or (null custom) (stringp custom)))
+          (emash-agent--fail "invalid_arguments"))))))
+
+(defun emash-agent-answer (id interaction-id &optional answers reject)
+  "Answer or REJECT pending question INTERACTION-ID on delegated task ID."
+  (let* ((job (emash-agent--get id))
+         (n (emash-agent-task-round job))
+         (buf (emash-agent-task-buffer job)))
+    (when (emash-agent-task-closed job)
+      (emash-agent--fail "session_closed"))
+    (unless (emash-agent-active-p job n)
+      (emash-agent--fail "not_waiting"))
+    (unless (emash-agent--text-p interaction-id)
+      (emash-agent--fail "invalid_arguments"))
+    (let ((item (cl-find-if
+                 (lambda (it)
+                   (and (eq (plist-get it :buffer) buf)
+                        (equal (plist-get it :id) interaction-id)
+                        (or (null (plist-get it :round))
+                            (equal (plist-get it :round) n))))
+                 emash-composer--pending-interactions)))
+      (unless item
+        (emash-agent--fail "interaction_not_found"))
+      (unless (and (eq (plist-get item :kind) 'question)
+                   (functionp (plist-get item :answer-fn)))
+        (emash-agent--fail "interaction_not_answerable"))
+      (unless reject
+        (emash-agent--validate-answers item answers))
+      (setq emash-composer--pending-interactions
+            (delq item emash-composer--pending-interactions))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf (force-mode-line-update)))
+      (funcall (plist-get item :answer-fn) item answers reject)
+      (when (and (eq (emash-agent-task-status job) 'waiting-user)
+                 (buffer-live-p buf)
+                 (zerop (emash-composer-pending-count buf)))
+        (emash-agent-update job n 'progress))
+      (emash-agent--snapshot job n))))
 
 (defun emash-agent-cancel (id)
   "Stop the active round and discard unsent messages for ID."

@@ -21,7 +21,8 @@ description: 查询 Emash 可用角色，按用户指定的分工向 Codex 或 D
 
 | 返回状态 | 下一步 |
 |---|---|
-| `waiting-user` 或含 `blocked_by` | 即使当前轮为 `queued`，也先提醒用户在 Emash 按 `C-c C-a`。待用户处理后再查原轮次。 |
+| `waiting-user`（`reason: "input-needed"` 且含 `interactions`） | 读取 `interactions` 中的问题与选项：若结合已知需求/代码库即可确定答案，直接调用 `answer(task_id, interaction_id, answers)`（或 `reject: true`）后继续 `wait`；若涉及用户偏好、需求取舍或不确定决策，先向用户确认，再调用 `answer` 或提示用户在 Emash 按 `C-c C-a`。 |
+| `waiting-user`（`reason: "permission"`）或含 `blocked_by` | 权限审批只能由用户处理：提醒用户在 Emash 按 `C-c C-a`，待用户处理后再查原轮次。若 `blocked_by` 含 `interactions` 提问，可按上一行先处理问题。 |
 | `starting`、`running`、`queued`、`cancelling` | 继续等待该轮。 |
 | `failed`、`cancelled` | 停止等待，核对已有改动，报告原因和未完成项。 |
 | `completed` | 本轮已结束。根据用户的目标和分工判断结果是否充分。需要继续时，用 `send(task_id, message)` 并等待返回的新轮次。 |
