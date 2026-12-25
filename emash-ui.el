@@ -562,20 +562,27 @@ while streaming cannot yank the cursor to the block start (or the block above)."
   (let ((bounds (emash-ui-find-fragment block-id)))
     (when bounds
       (let ((rendered (emash-ui--render-fragment-text state)))
-        (emash-ui-with-transcript-write
-          (atomic-change-group
-            (let ((start (car bounds)))
-              (emash-ui--replace-region start (cdr bounds) rendered)
-              (emash-ui--index-put block-id start))))
+        (unless (equal-including-properties
+                 rendered (buffer-substring (car bounds) (cdr bounds)))
+          (emash-ui-with-transcript-write
+            (atomic-change-group
+              (let ((start (car bounds)))
+                (emash-ui--replace-region start (cdr bounds) rendered)
+                (emash-ui--index-put block-id start)))))
         t))))
+
+(defvar-local emash-ui--last-render-width nil
+  "Last window body width used to lay out fragments in this buffer.")
 
 (defun emash-ui-refresh-fragments ()
   "Re-render every fragment in the current buffer for the current width.
-Called after the window size changes so header truncation and soft wrapping
+Called after the window width changes so header truncation and soft wrapping
 follow the frame instead of the width that was current when the block landed."
   (interactive)
+  (setq emash-ui--last-render-width (emash-ui--window-width))
   (let ((ids nil)
-        (seen (make-hash-table :test 'equal)))
+        (seen (make-hash-table :test 'equal))
+        (inhibit-redisplay t))
     (save-excursion
       (goto-char (point-min))
       (while (< (point) (point-max))
@@ -597,11 +604,12 @@ follow the frame instead of the width that was current when the block landed."
   "Pending debounce timer that re-renders fragments after a resize.")
 
 (defun emash-ui--refresh-timer-fn (buffer)
-  "Re-render BUFFER's fragments once a resize has settled."
+  "Re-render BUFFER's fragments once a width resize has settled."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
       (setq emash-ui--refresh-timer nil)
-      (emash-ui-refresh-fragments))))
+      (unless (eql (emash-ui--window-width) emash-ui--last-render-width)
+        (emash-ui-refresh-fragments)))))
 
 (defun emash-ui-schedule-refresh (buffer)
   "Schedule a debounced fragment re-render for BUFFER."
@@ -611,12 +619,18 @@ follow the frame instead of the width that was current when the block landed."
             (run-at-time 0.15 nil #'emash-ui--refresh-timer-fn buffer)))))
 
 (defun emash-ui--on-frame-size-change (frame)
-  "Re-render fragments in `emash-mode' buffers shown in FRAME."
+  "Re-render fragments in `emash-mode' buffers shown in FRAME on width change."
   (dolist (win (window-list frame 'nomini))
     (let ((buf (window-buffer win)))
       (when (and (buffer-live-p buf)
                  (with-current-buffer buf (derived-mode-p 'emash-mode)))
-        (emash-ui-schedule-refresh buf)))))
+        (with-current-buffer buf
+          (let ((width (emash-ui--window-width)))
+            (cond
+             ((null emash-ui--last-render-width)
+              (setq emash-ui--last-render-width width))
+             ((not (eql width emash-ui--last-render-width))
+              (emash-ui-schedule-refresh buf)))))))))
 
 (add-hook 'window-size-change-functions #'emash-ui--on-frame-size-change)
 

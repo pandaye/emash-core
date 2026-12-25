@@ -1113,5 +1113,66 @@ tick, so a meow `,t'/`,l' selection visually grows back to the block start."
                 (should (eq (nth 2 (car resolved)) t)))))
         (kill-buffer buf)))))
 
+(ert-deftest emash-agent-test-prune-and-cleanup-finished-buffers ()
+  (emash-test-jobs
+    (let* ((emash-agent-max-finished-buffers 1)
+           (b1 (generate-new-buffer " *emash-fin-1*"))
+           (b2 (generate-new-buffer " *emash-fin-2*"))
+           (b3 (generate-new-buffer " *emash-run-3*"))
+           (id1 (plist-get (emash-agent-delegate "test" dir "one") :task_id))
+           (id2 (plist-get (emash-agent-delegate "test" dir "two") :task_id))
+           (id3 (plist-get (emash-agent-delegate "test" dir "three") :task_id))
+           (j1 (emash-agent--get id1))
+           (j2 (emash-agent--get id2))
+           (j3 (emash-agent--get id3)))
+      (unwind-protect
+          (progn
+            (sleep-for .02)
+            (with-current-buffer b1 (emash-agent-bind j1))
+            (with-current-buffer b2 (emash-agent-bind j2))
+            (with-current-buffer b3 (emash-agent-bind j3))
+            (emash-agent-update j1 1 'completed "res-1")
+            (setf (emash-agent-task-finished-at j1) 100.0)
+            (emash-agent-update j2 1 'completed "res-2")
+            (setf (emash-agent-task-finished-at j2) 200.0)
+            (sleep-for .02)
+            ;; Oldest finished buffer (b1) pruned, newest (b2) and running (b3) kept
+            (should-not (buffer-live-p b1))
+            (should (buffer-live-p b2))
+            (should (buffer-live-p b3))
+            ;; Completed result of pruned job remains queryable via wait
+            (let (snap)
+              (emash-agent-wait id1 0 (lambda (v) (setq snap v)) 1)
+              (should (equal (plist-get snap :result) "res-1")))
+            ;; Manual cleanup kills remaining finished buffer but keeps running one
+            (should (= (emash-agent-cleanup t) 1))
+            (should-not (buffer-live-p b2))
+            (should (buffer-live-p b3)))
+        (dolist (b (list b1 b2 b3))
+          (when (buffer-live-p b) (kill-buffer b)))))))
+
+(ert-deftest emash-core-test-height-change-skips-fragment-refresh ()
+  "Opening/closing a minibuffer only changes height and must not re-render."
+  (with-temp-buffer
+    (emash-mode)
+    (let ((width 120)
+          (scheduled 0))
+      (cl-letf (((symbol-function 'window-list) (lambda (&rest _) (list 'win)))
+                ((symbol-function 'window-buffer) (lambda (_) (current-buffer)))
+                ((symbol-function 'emash-ui--window-width) (lambda (&optional _) width))
+                ((symbol-function 'emash-ui-schedule-refresh)
+                 (lambda (_) (setq scheduled (1+ scheduled)))))
+        ;; First size-change (e.g. minibuffer opens): records width, skips refresh
+        (emash-ui--on-frame-size-change nil)
+        (should (= scheduled 0))
+        (should (= emash-ui--last-render-width 120))
+        ;; Repeated height-only changes (minibuffer grows/closes): still skipped
+        (emash-ui--on-frame-size-change nil)
+        (should (= scheduled 0))
+        ;; Actual width change schedules a refresh
+        (setq width 80)
+        (emash-ui--on-frame-size-change nil)
+        (should (= scheduled 1))))))
+
 (provide 'emash-core-test)
 ;;; emash-core-test.el ends here

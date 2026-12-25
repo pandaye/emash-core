@@ -21,12 +21,21 @@ Optional keys are :description and :provider."
 Keep enabled with shared clients that cannot identify the caller."
   :type 'boolean :group 'emash)
 
+(defcustom emash-agent-max-finished-buffers 8
+  "Maximum number of finished delegated chat buffers to keep alive.
+Older non-visible finished buffers are killed automatically while keeping
+their completed round results queryable via `wait'.  Set to nil to disable."
+  :type '(choice (integer :tag "Max finished buffers")
+                 (const :tag "Keep all" nil))
+  :group 'emash)
+
 (define-error 'emash-agent-error "Emash delegation failed")
 (defvar emash-agent--backends nil)
 (defvar emash-agent--tasks (make-hash-table :test 'equal))
 (defvar-local emash-agent-current nil)
 (cl-defstruct emash-agent-task id name profile cwd title buffer session
               (round 0) (last 0) status result closed queue waiters
+              finished-at
               (history (make-hash-table)))
 
 (cl-defun emash-agent-register-backend (name &key start send cancel (access 'read-only) available)
@@ -189,6 +198,8 @@ Return a function to detach this wait without stopping the task."
                      (if (eq (emash-agent-task-status job) 'cancelling) 'cancelled event))
                     (_ (error "Unknown delegation event")))))
       (setf (emash-agent-task-status job) status)
+      (when (memq status '(completed failed cancelled))
+        (setf (emash-agent-task-finished-at job) (float-time)))
       (when (memq status '(failed cancelled)) (emash-agent--discard job))
       (emash-agent--save
        job n status
@@ -199,7 +210,61 @@ Return a function to detach this wait without stopping the task."
          ('cancelled '(:reason "cancelled"))))
       (emash-agent--wake job)
       (when (eq status 'completed)
-        (emash-agent--dispatch-next job)))))
+        (emash-agent--dispatch-next job))
+      (when (and (integerp emash-agent-max-finished-buffers)
+                 (memq (emash-agent-task-status job) '(completed failed cancelled))
+                 (null (emash-agent-task-queue job)))
+        (run-at-time 0 nil #'emash-agent--prune-finished-buffers)))))
+
+(defun emash-agent--finished-jobs ()
+  "Return finished delegated jobs with live buffers, oldest first."
+  (let (jobs)
+    (maphash (lambda (_id job)
+               (let ((buf (emash-agent-task-buffer job)))
+                 (when (and (buffer-live-p buf)
+                            (memq (emash-agent-task-status job)
+                                  '(completed failed cancelled))
+                            (null (emash-agent-task-queue job)))
+                   (push job jobs))))
+             emash-agent--tasks)
+    (sort jobs (lambda (a b)
+                 (< (or (emash-agent-task-finished-at a) 0)
+                    (or (emash-agent-task-finished-at b) 0))))))
+
+(defun emash-agent--prune-finished-buffers ()
+  "Kill oldest non-visible finished delegated buffers beyond limit."
+  (when (and (integerp emash-agent-max-finished-buffers)
+             (>= emash-agent-max-finished-buffers 0))
+    (let* ((jobs (emash-agent--finished-jobs))
+           (excess (- (length jobs) emash-agent-max-finished-buffers)))
+      (dolist (job jobs)
+        (when (> excess 0)
+          (let ((buf (emash-agent-task-buffer job)))
+            (when (and (buffer-live-p buf)
+                       (not (eq buf (current-buffer)))
+                       (not (get-buffer-window buf t)))
+              (kill-buffer buf)
+              (setq excess (1- excess)))))))))
+
+;;;###autoload
+(defun emash-agent-cleanup (&optional include-visible)
+  "Kill finished delegated chat buffers to reclaim memory and GC overhead.
+By default, skips buffers visible in a window; with prefix arg
+INCLUDE-VISIBLE, kills those too."
+  (interactive "P")
+  (let ((killed 0))
+    (dolist (job (emash-agent--finished-jobs))
+      (let ((buf (emash-agent-task-buffer job)))
+        (when (and (buffer-live-p buf)
+                   (or include-visible
+                       (and (not (eq buf (current-buffer)))
+                            (not (get-buffer-window buf t)))))
+          (kill-buffer buf)
+          (setq killed (1+ killed)))))
+    (when (called-interactively-p 'interactive)
+      (message "Emash: cleaned %d finished delegated buffer%s"
+               killed (if (= killed 1) "" "s")))
+    killed))
 
 (defun emash-agent-close ()
   "Retire the current delegated session without losing completed rounds."
