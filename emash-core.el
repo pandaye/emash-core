@@ -1,4 +1,4 @@
-;;; emash-core.el --- Shared TUI-first UI/transcript/composer core for emash clients -*- lexical-binding: t; -*-
+;;; emash-core.el --- Shared TUI-first frontend and local MCP delegation core for emash clients -*- lexical-binding: t; -*-
 
 ;; Author: emash contributors
 ;; Version: 0.1.0
@@ -8,13 +8,16 @@
 
 ;;; Commentary:
 ;; `emash-core' provides the shared, backend-agnostic TUI-first frontend
-;; framework used by AI harness clients (`agy-emash', `dsh-emash', etc.):
+;; and local MCP delegation core used by AI harness clients (`dsh-emash',
+;; `codex-emash', `agy-emash', `codebuddy-emash'):
 ;; - `emash-ui'         — terminal-safe faces, collapsible fragments, Hyperbole
 ;; - `emash-markdown'   — zero-dependency Markdown + CJK table renderer
 ;; - `emash-transcript' — user blocks, thinking, 50ms streaming, LCS diff, footer
 ;; - `emash-composer'   — `❯ ' input, history, CAPFs, safety rules & queue
 ;; - `emash-session'    — Recents + cwd-grouped session list view
 ;; - `emash-chat'       — base `emash-mode' major mode and keymap
+;; - `emash-agent'      — delegated session lifecycle, question answering, pruning
+;; - `emash-mcp'        — local Unix-socket MCP server for delegation tools
 
 ;;; Code:
 
